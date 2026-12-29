@@ -40,10 +40,11 @@ mod tree;
 pub mod view;
 
 pub use append_writer::{
-    PACT_APPEND_CAPABILITY, PACT_APPEND_RECEIPT_KIND, PACT_APPEND_REQUEST_SCHEMA,
-    PACT_MESSAGE_ORDER_REPAIR_MARKER, PactAppendBatch, PactAppendFailure, PactAppendMessage,
-    PactAppendOptions, PactAppendOutcome, PactAppendReceipt, PactAppendWriter, PactFileVersion,
-    PactMaintenanceReport, PactMessageOrderRepair,
+    PACT_APPEND_CAPABILITY, PACT_APPEND_EXTENSIONS_CAPABILITY,
+    PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA, PACT_APPEND_RECEIPT_KIND, PACT_APPEND_REQUEST_SCHEMA,
+    PACT_MESSAGE_ORDER_REPAIR_MARKER, PactAppendBatch, PactAppendExtensionBatch, PactAppendFailure,
+    PactAppendMessage, PactAppendOptions, PactAppendOutcome, PactAppendReceipt, PactAppendWriter,
+    PactFileVersion, PactMaintenanceReport, PactMessageOrderRepair,
 };
 pub use components::{
     AuthoringComponentOptions, BUILT_IN_PAYLOAD_SLOT_POLICIES, CANONICAL_COMPONENT_KINDS,

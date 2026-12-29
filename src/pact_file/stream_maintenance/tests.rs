@@ -12,6 +12,8 @@ use crate::{
     PactAppendWriter, PactAttrs, PactMemoryOptions,
 };
 
+mod execution_probe;
+
 fn options(prefix: &str) -> DeterministicAuthoringOptions {
     DeterministicAuthoringOptions::new(prefix.to_string(), 1_000_000, 1).expect("options")
 }
@@ -74,7 +76,7 @@ fn part(value: serde_json::Value) -> Component {
     Component::from_component_value(&value).expect("part")
 }
 
-fn recorded_fixture(dir: &Path, batches: usize) -> PathBuf {
+pub(super) fn recorded_fixture(dir: &Path, batches: usize) -> PathBuf {
     let path = dir.join("maintenance.pact");
     let mut writer = PactAppendWriter::open_with_deterministic_authoring(
         &path,
@@ -147,7 +149,7 @@ fn recorded_fixture(dir: &Path, batches: usize) -> PathBuf {
 }
 
 #[derive(Debug, PartialEq)]
-struct Observation {
+pub(super) struct Observation {
     transactions: Vec<(
         u64,
         String,
@@ -163,7 +165,7 @@ struct Observation {
     contents: Vec<(String, serde_json::Value)>,
 }
 
-fn observe(path: &Path, batches: usize) -> Observation {
+pub(super) fn observe(path: &Path, batches: usize) -> Observation {
     let snapshot = Snapshot::open(path, Arc::new(IoCounterSet::default())).expect("snapshot");
     let transactions = TransactionStream::new(&snapshot)
         .map(|item| {

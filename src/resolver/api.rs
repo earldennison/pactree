@@ -1265,13 +1265,16 @@ impl PactResolver {
     pub fn stage_extensions(
         &mut self,
         branch_id: &str,
-        records: Vec<crate::PactExtensionRecord>,
+        mut records: Vec<crate::PactExtensionRecord>,
     ) -> PactResult<()> {
         if !self.ledger.branches.contains_key(branch_id) {
             return Err(PactError::not_found(format!(
                 "branch not found: {branch_id}"
             )));
         }
+        crate::extension::stamp_extension_timestamps_with(&mut records, || {
+            self.next_authoring_timestamp_ns()
+        });
         crate::extension::validate_extension_batch(&records)?;
         let mut existing_ids = self
             .ledger

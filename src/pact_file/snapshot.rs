@@ -1403,6 +1403,55 @@ impl Snapshot {
         self.hydrate_transaction(transaction, index_root)
     }
 
+    pub(crate) fn extension_records_at_revision(
+        &self,
+        branch: &str,
+        revision: u64,
+    ) -> PactResult<(String, Vec<crate::PactExtensionRecord>)> {
+        let key = IndexKey::Revision {
+            branch: branch.to_string(),
+            revision,
+        };
+        let raw_address = self.index_value(&key)?.ok_or_else(|| {
+            PactError::corrupt(format!(
+                "Pact extension reference names missing revision {revision} on branch {branch}"
+            ))
+        })?;
+        let address = decode_u64_index_value(&raw_address, "extension transaction address")?;
+        let committed = usize::try_from(self.committed_len)
+            .map_err(|_| PactError::corrupt("Pact committed length exceeds platform limits"))?
+            .min(self.shared.mapping.len());
+        let start = usize::try_from(address)
+            .ok()
+            .filter(|offset| *offset < committed)
+            .ok_or_else(|| {
+                PactError::corrupt(format!(
+                    "Pact extension transaction address {address} exceeds committed length"
+                ))
+            })?;
+        let mut position = start;
+        let record = super::codec::read_record(&self.shared.mapping[..committed], &mut position)?;
+        let transaction = if record.kind == super::codec::RecordKind::CompactTransaction {
+            let transaction = super::compact_codec::decode_standalone_core(record.payload)?;
+            self.counters.record(&IoCounters {
+                bytes_read: (position.saturating_sub(start)) as u64,
+                records_decoded: 1,
+                ..IoCounters::default()
+            });
+            transaction
+        } else {
+            let (transaction, _) = self.decode_transaction_at(address)?;
+            transaction
+        };
+        if transaction.branch_id != branch || transaction.public_trace.branch_id != branch {
+            return Err(PactError::corrupt(
+                "Pact extension reference resolved a transaction from another branch",
+            ));
+        }
+        let records = crate::extension::records_from_trace(&transaction.public_trace)?;
+        Ok((transaction.public_trace.transaction_id, records))
+    }
+
     pub(crate) fn decode_transaction_at(
         &self,
         address: u64,

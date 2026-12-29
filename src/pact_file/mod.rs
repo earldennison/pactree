@@ -416,8 +416,12 @@ pub(crate) fn commit_ledger(path: &Path, request: LedgerCommit<'_>) -> PactResul
 pub(crate) fn append_extension_records(
     path: &Path,
     branch_id: &str,
-    records: Vec<crate::PactExtensionRecord>,
+    mut records: Vec<crate::PactExtensionRecord>,
 ) -> PactResult<crate::PactExtensionCommit> {
+    crate::extension::stamp_extension_timestamps_with(
+        &mut records,
+        crate::components::now_created_at_ns,
+    );
     crate::extension::validate_extension_batch(&records)?;
     let snapshot = snapshot::Snapshot::open(path, Arc::new(backend::IoCounterSet::default()))?;
     let mut metadata = snapshot.metadata()?.clone();

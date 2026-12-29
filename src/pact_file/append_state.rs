@@ -37,7 +37,10 @@ pub(crate) struct Admission {
     pub(crate) lifecycle_added: Vec<String>,
 }
 
-pub(crate) struct AppendState {
+/// The persisted scalars needed to publish a context-free transaction. No topology,
+/// membership tables or message authoring policy belongs to a neutral writer head.
+#[derive(Clone)]
+pub(crate) struct AppendHead {
     pub(crate) branch_id: String,
     pub(crate) root_id: String,
     pub(crate) file_identity: String,
@@ -49,6 +52,23 @@ pub(crate) struct AppendState {
     pub(crate) base_ref: PactRef,
 
     pub(crate) derived_depth: bool,
+}
+
+impl std::ops::Deref for AppendState {
+    type Target = AppendHead;
+    fn deref(&self) -> &AppendHead {
+        &self.head
+    }
+}
+
+impl std::ops::DerefMut for AppendState {
+    fn deref_mut(&mut self) -> &mut AppendHead {
+        &mut self.head
+    }
+}
+
+pub(crate) struct AppendState {
+    pub(crate) head: AppendHead,
     pub(crate) root_child_count: u64,
     pub(crate) next_offset: i64,
     pub(crate) node_count: u64,
@@ -228,10 +248,20 @@ pub(crate) fn is_shiftable(row: &NodeRow) -> bool {
 }
 
 impl AppendState {
+    #[cfg(test)]
     pub(crate) fn bootstrap(
         snapshot: &Snapshot,
         branch_id: &str,
         options: &PactMemoryOptions,
+    ) -> PactResult<Self> {
+        Self::bootstrap_writer(snapshot, branch_id, options, &mut None)
+    }
+
+    pub(crate) fn bootstrap_writer(
+        snapshot: &Snapshot,
+        branch_id: &str,
+        options: &PactMemoryOptions,
+        neutral: &mut Option<AppendHead>,
     ) -> PactResult<Self> {
         options.validate()?;
         let metadata = snapshot.metadata()?;
@@ -249,23 +279,25 @@ impl AppendState {
             .ok_or_else(|| PactError::corrupt("Pact head metadata is missing the branch head"))?;
         let index_root = snapshot.index_root();
         let mut state = Self {
-            branch_id: branch_id.to_string(),
-            root_id: metadata.root_id.clone(),
-            file_identity,
-            generation: snapshot.generation(),
-            committed_len: snapshot.committed_len(),
-            index_root,
-            head_revision,
-            lifecycle_tick: 0,
-            base_ref: PactRef {
-                root_id: metadata.root_id.clone(),
+            head: AppendHead {
                 branch_id: branch_id.to_string(),
-                revision: None,
-                transaction_id: None,
-                component_id: None,
-                content_ref: None,
+                root_id: metadata.root_id.clone(),
+                file_identity,
+                generation: snapshot.generation(),
+                committed_len: snapshot.committed_len(),
+                index_root,
+                head_revision,
+                lifecycle_tick: 0,
+                base_ref: PactRef {
+                    root_id: metadata.root_id.clone(),
+                    branch_id: branch_id.to_string(),
+                    revision: None,
+                    transaction_id: None,
+                    component_id: None,
+                    content_ref: None,
+                },
+                derived_depth: false,
             },
-            derived_depth: false,
             root_child_count: 0,
             next_offset: 0,
             node_count: 0,
@@ -284,6 +316,7 @@ impl AppendState {
             lifecycle_seen: CowBTree::from_root(None),
         };
         let later = state.load_branch_history(snapshot)?;
+        *neutral = Some(state.head.clone());
         state.load_topology(snapshot)?;
 
         let scan_traces =
@@ -386,6 +419,9 @@ impl AppendState {
     }
 
     fn load_branch_history(&mut self, snapshot: &Snapshot) -> PactResult<Vec<u64>> {
+        #[cfg(test)]
+        crate::tests::instrumentation::APPEND_HISTORY_SCANS
+            .with(|count| count.set(count.get() + 1));
         let mut later = Vec::new();
         self.load_baseline_membership(snapshot)?;
 
@@ -853,11 +889,14 @@ impl AppendState {
         self.lifecycle_stale = stale;
         Ok(())
     }
+}
 
+impl AppendHead {
     pub(crate) fn verify_pinned(&self, snapshot: &Snapshot) -> PactResult<()> {
         if snapshot.source_file_identity() != self.file_identity
             || snapshot.generation() != self.generation
             || snapshot.committed_len() != self.committed_len
+            || snapshot.index_root() != self.index_root
         {
             return Err(PactError::invalid(format!(
                 "Pact append state is stale: pinned generation {} watermark {}, file is at generation {} watermark {}",
@@ -869,7 +908,9 @@ impl AppendState {
         }
         Ok(())
     }
+}
 
+impl AppendState {
     pub(crate) fn node(&self, id: &str) -> PactResult<Option<NodeRow>> {
         let Some(bytes) = self.nodes.get(&self.pages, id.as_bytes())? else {
             return Ok(None);
@@ -1114,7 +1155,9 @@ impl AppendState {
         self.lifecycle_stale = 0;
         Ok(stale)
     }
+}
 
+impl AppendHead {
     pub(crate) fn advance(
         &mut self,
         revision: u64,
@@ -1127,7 +1170,9 @@ impl AppendState {
         self.committed_len = committed_len;
         self.index_root = index_root;
     }
+}
 
+impl AppendState {
     pub(crate) fn root_child_ids(&self) -> PactResult<Vec<String>> {
         let mut ids = Vec::with_capacity(self.root_child_count as usize);
         let mut turns = self.turn_pages(SCAN_PAGE_ENTRIES);

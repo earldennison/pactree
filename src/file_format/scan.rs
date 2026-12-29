@@ -24,6 +24,10 @@ pub enum ScanMode {
     CollectRecords,
 }
 
+const SCAN_CACHE_MAX_ENTRIES: usize = 16;
+const SCAN_CACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const SCAN_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ScanCacheKey {
     path: PathBuf,
@@ -32,18 +36,138 @@ struct ScanCacheKey {
     collect_records: bool,
 }
 
+struct ScanCacheEntry {
+    key: ScanCacheKey,
+    scanned: Arc<ScannedFile>,
+    retained_bytes: usize,
+}
+
 #[derive(Default)]
 struct ScanCache {
-    entries: Vec<(ScanCacheKey, Arc<ScannedFile>)>,
+    entries: Vec<ScanCacheEntry>,
+    total_bytes: usize,
     hits: u64,
     misses: u64,
     invalidations: u64,
+}
+
+impl ScanCache {
+    fn get_lru(&mut self, key: &ScanCacheKey) -> Option<Arc<ScannedFile>> {
+        let pos = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(pos);
+        let scanned = Arc::clone(&entry.scanned);
+        self.entries.push(entry);
+        self.hits += 1;
+        Some(scanned)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: ScanCacheKey,
+        scanned: Arc<ScannedFile>,
+        retained_bytes: usize,
+    ) {
+        self.remove_matching(|entry| {
+            entry.key.path == key.path && entry.key.collect_records == key.collect_records
+        });
+        if retained_bytes > SCAN_CACHE_MAX_ENTRY_BYTES {
+            // Never pin oversized full-ledger scans in static process memory; return directly
+            // to the caller so memory is freed as soon as the caller drops its Arc.
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= SCAN_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(retained_bytes) > SCAN_CACHE_MAX_TOTAL_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.retained_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(retained_bytes);
+        self.entries.push(ScanCacheEntry {
+            key,
+            scanned,
+            retained_bytes,
+        });
+    }
+
+    fn remove_matching<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&ScanCacheEntry) -> bool,
+    {
+        let mut removed = 0usize;
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut kept_bytes = 0usize;
+        for entry in self.entries.drain(..) {
+            if predicate(&entry) {
+                removed += 1;
+            } else {
+                kept_bytes = kept_bytes.saturating_add(entry.retained_bytes);
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        self.total_bytes = kept_bytes;
+        removed
+    }
+
+    fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.invalidations += 1;
+        }
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn estimate_scanned_retained_bytes(scanned: &ScannedFile, collect_records: bool) -> usize {
+    let base = std::mem::size_of::<ScannedFile>()
+        .saturating_add(
+            scanned
+                .errors
+                .iter()
+                .map(|err| err.len().saturating_add(32))
+                .sum::<usize>(),
+        )
+        .saturating_add(4096);
+    if !collect_records {
+        return base;
+    }
+    // `serde_json::Value` DOM trees retain roughly 4x their serialized JSON payload size on heap.
+    let records_bytes = scanned.records.iter().fold(0usize, |acc, rec| {
+        acc.saturating_add(
+            rec.payload_bytes
+                .saturating_mul(4)
+                .saturating_add(rec.kind.len())
+                .saturating_add(128),
+        )
+    });
+    base.saturating_add(records_bytes)
+        .max(scanned.manifest.file_bytes)
 }
 
 static SCAN_CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
 
 fn scan_cache() -> &'static Mutex<ScanCache> {
     SCAN_CACHE.get_or_init(|| Mutex::new(ScanCache::default()))
+}
+
+pub fn clear_scan_cache() {
+    let Some(cache) = SCAN_CACHE.get() else {
+        return;
+    };
+    if let Ok(mut cache) = cache.lock() {
+        cache.clear();
+    }
+}
+
+pub fn scan_cache_retained_bytes() -> usize {
+    let Some(cache) = SCAN_CACHE.get() else {
+        return 0;
+    };
+    cache
+        .lock()
+        .map(|cache| cache.total_bytes)
+        .unwrap_or_default()
 }
 
 pub fn scan_file(bytes: &[u8], collect_records: bool) -> ScannedFile {
@@ -104,9 +228,7 @@ pub(super) fn scan_file_cached(path: &Path, collect_records: bool) -> PactResult
         let mut cache = scan_cache()
             .lock()
             .map_err(|_| PactError::internal("failed to lock .pact scan cache"))?;
-        if let Some((_, scanned)) = cache.entries.iter().find(|(entry, _)| entry == &key) {
-            let scanned = Arc::clone(scanned);
-            cache.hits += 1;
+        if let Some(scanned) = cache.get_lru(&key) {
             return Ok(scanned);
         }
         cache.misses += 1;
@@ -114,16 +236,11 @@ pub(super) fn scan_file_cached(path: &Path, collect_records: bool) -> PactResult
     let bytes = fs::read(path)
         .map_err(|error| PactError::storage(format!("failed to read .pact file: {error}")))?;
     let scanned = Arc::new(scan_file(&bytes, collect_records));
+    let retained_bytes = estimate_scanned_retained_bytes(&scanned, collect_records);
     let mut cache = scan_cache()
         .lock()
         .map_err(|_| PactError::internal("failed to lock .pact scan cache"))?;
-    cache
-        .entries
-        .retain(|(entry, _)| entry.path != key.path || entry.collect_records != collect_records);
-    cache.entries.push((key, Arc::clone(&scanned)));
-    if cache.entries.len() > 16 {
-        cache.entries.remove(0);
-    }
+    cache.insert_bounded(key, Arc::clone(&scanned), retained_bytes);
     Ok(scanned)
 }
 
@@ -131,12 +248,10 @@ pub(super) fn invalidate_scan_cache(path: &Path) {
     let Some(cache) = SCAN_CACHE.get() else {
         return;
     };
-    if let Ok(mut cache) = cache.lock() {
-        let before = cache.entries.len();
-        cache.entries.retain(|(entry, _)| entry.path != path);
-        if cache.entries.len() != before {
-            cache.invalidations += 1;
-        }
+    if let Ok(mut cache) = cache.lock()
+        && cache.remove_matching(|entry| entry.key.path == path) > 0
+    {
+        cache.invalidations += 1;
     }
 }
 
@@ -376,3 +491,6 @@ impl PactReadSession {
         validation_from_scan_ref(&self.scanned)
     }
 }
+
+#[cfg(test)]
+mod tests;

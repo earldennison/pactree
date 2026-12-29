@@ -11,7 +11,7 @@ use crate::extension::PactExtensionRecord;
 use crate::memory::PactMemoryOptions;
 use crate::pact_file::append_commit::{PinnedFile, PublishError, WriterLock, pin, publish};
 use crate::pact_file::append_prepare::AppendMessage;
-use crate::pact_file::append_state::AppendState;
+use crate::pact_file::append_state::{AppendHead, AppendState};
 use crate::pact_file::backend::IoCounterSet;
 use crate::pact_file::index::{IndexKey, MessageOrderRepairPlan};
 use crate::pact_file::log::FaultPoint;
@@ -26,6 +26,12 @@ use crate::{ContextTree, ContextTreeOptions, DeterministicAuthoringOptions, Pact
 
 #[cfg(test)]
 mod tests;
+
+mod extensions;
+pub use extensions::{
+    PACT_APPEND_EXTENSIONS_CAPABILITY, PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA,
+    PactAppendExtensionBatch,
+};
 
 pub const PACT_APPEND_RECEIPT_KIND: &str = "pactree.append.receipt.v1";
 
@@ -222,6 +228,7 @@ pub struct PactAppendWriter {
     pinned: PinnedFile,
 
     state: Option<AppendState>,
+    neutral_head: Option<AppendHead>,
     reconciliation_required: bool,
     _lock: WriterLock,
     counters: Arc<IoCounterSet>,
@@ -532,6 +539,7 @@ impl PactAppendWriter {
             },
             pinned,
             state: None,
+            neutral_head: None,
             reconciliation_required: false,
             _lock: lock,
             counters,
@@ -577,27 +585,36 @@ impl PactAppendWriter {
     }
 
     fn bootstrap_state(&mut self) -> Result<(), PactAppendFailure> {
-        match AppendState::bootstrap(&self.pinned.snapshot, &self.branch_id, &self.options) {
+        self.reconciliation_required = true;
+        let mut neutral = None;
+        let full = match AppendState::bootstrap_writer(
+            &self.pinned.snapshot,
+            &self.branch_id,
+            &self.options,
+            &mut neutral,
+        ) {
             Ok(mut state) => {
                 if self.append_options.derived_depth {
                     state.derived_depth = true;
                 }
-                self.state = Some(state);
-                Ok(())
+                Some(state)
             }
             Err(error)
-                if self.version.revision == 0
-                    && error.kind() == PactErrorKind::Unsupported
+                if error.kind() == PactErrorKind::Unsupported
                     && error.to_string().contains("hollow") =>
             {
-                self.state = None;
-                Ok(())
+                None
             }
-            Err(error) => Err(map_precommit(error)),
-        }
+            Err(error) => return Err(map_precommit(error)),
+        };
+        self.state = full;
+        self.neutral_head = neutral;
+        self.reconciliation_required = false;
+        Ok(())
     }
 
     fn repin(&mut self) -> Result<(), PactAppendFailure> {
+        self.reconciliation_required = true;
         self.pinned =
             pin(&self.path, Arc::clone(&self.counters), &self.options).map_err(map_precommit)?;
         self.refresh_version()?;
@@ -605,11 +622,21 @@ impl PactAppendWriter {
     }
 
     fn repin_after_publish(&mut self) -> Result<(), PactAppendFailure> {
+        self.reconciliation_required = true;
+        let platform_id = self.pinned.platform_id;
         self.pinned =
             pin(&self.path, Arc::clone(&self.counters), &self.options).map_err(map_precommit)?;
         self.refresh_version()?;
         match self.state.as_ref() {
-            Some(state) if state.verify_pinned(&self.pinned.snapshot).is_ok() => Ok(()),
+            Some(state)
+                if state.verify_pinned(&self.pinned.snapshot).is_ok()
+                    && self.pinned.platform_id == platform_id
+                    && state.head_revision == self.version.revision =>
+            {
+                self.neutral_head = Some(state.head.clone());
+                self.reconciliation_required = false;
+                Ok(())
+            }
             _ => self.bootstrap_state(),
         }
     }
@@ -796,12 +823,13 @@ impl PactAppendWriter {
         let Some((_, value)) = entries.into_iter().next() else {
             return Ok(None);
         };
-        let locator: crate::extension::IndexedExtensionLocator = serde_json::from_slice(&value)
-            .map_err(|error| {
-                PactError::corrupt(format!("invalid Pact extension locator: {error}"))
-            })?;
-        let row =
-            crate::pact_file::extension::record(snapshot, &self.branch_id, &locator.record_id)?;
+        let mut cache = crate::pact_file::extension::ExtensionTxCache::default();
+        let row = crate::pact_file::extension::resolve_index_value(
+            snapshot,
+            &self.branch_id,
+            &value,
+            &mut cache,
+        )?;
         Ok(Some(row.record))
     }
 
@@ -863,6 +891,12 @@ impl PactAppendWriter {
             ));
         }
         self.validate_batch(&batch)?;
+        if self.state.is_none() && self.version.revision != 0 {
+            return Err(PactAppendFailure::UnsupportedSemantics(
+                "message append over a hollow context requires explicit context authoring"
+                    .to_string(),
+            ));
+        }
         let identity_hex = hex(&self.version.file_identity);
         let digest =
             request_digest(&identity_hex, &self.branch_id, &batch).map_err(map_precommit)?;

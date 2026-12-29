@@ -9,6 +9,7 @@ pub(crate) mod instrumentation {
     use std::cell::Cell;
 
     thread_local! {
+        pub(crate) static APPEND_HISTORY_SCANS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static BRANCH_TRACE_COMPONENT_TREE_REPLAYS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static LEDGER_HYDRATION_COUNT: Cell<usize> = const { Cell::new(0) };
         pub(crate) static PACT_TRANSACTION_DECODE_COUNT: Cell<usize> = const { Cell::new(0) };

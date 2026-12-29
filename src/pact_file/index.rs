@@ -825,8 +825,35 @@ pub(crate) fn message_order_key(revision: u64, rank: u64) -> PactResult<u64> {
         .ok_or_else(|| PactError::unsupported("Pact message order revision overflow"))
 }
 
+pub(crate) const EXTENSION_REF_MAGIC: &[u8; 4] = b"PXR1";
+
+pub(crate) fn encode_extension_ref(revision: u64, ordinal: u32) -> [u8; 16] {
+    let mut out = [0_u8; 16];
+    out[..4].copy_from_slice(EXTENSION_REF_MAGIC);
+    out[4..12].copy_from_slice(&revision.to_le_bytes());
+    out[12..16].copy_from_slice(&ordinal.to_le_bytes());
+    out
+}
+
+pub(crate) fn decode_extension_ref(bytes: &[u8]) -> PactResult<Option<(u64, u32)>> {
+    let Some(rest) = bytes.strip_prefix(EXTENSION_REF_MAGIC) else {
+        return Ok(None);
+    };
+    if rest.len() != 12 {
+        return Err(PactError::corrupt(
+            "Pact extension reference index value has invalid width",
+        ));
+    }
+    let revision = u64::from_le_bytes([
+        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+    ]);
+    let ordinal = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+    Ok(Some((revision, ordinal)))
+}
+
 fn extension_index_updates(
     records: &[crate::extension::IndexedExtensionRecord],
+    revision_ref_target: Option<(&str, u64)>,
     updates: &mut Vec<(IndexKey, Vec<u8>)>,
 ) -> PactResult<()> {
     for extension in records {
@@ -835,7 +862,54 @@ fn extension_index_updates(
         let revision = extension.revision;
         let ordinal = extension.ordinal;
         let record_hash = IndexKey::extension_key_hash(&extension.record.record_id);
-        let value = serde_json::to_vec(&crate::extension::IndexedExtensionValue {
+        let ref_entry = revision_ref_target
+            .filter(|&(tx_branch, tx_revision)| {
+                tx_branch == extension.branch_id && tx_revision == revision
+            })
+            .and_then(|_| u32::try_from(ordinal).ok())
+            .map(|ordinal_u32| encode_extension_ref(revision, ordinal_u32).to_vec());
+
+        if let Some(entry) = ref_entry {
+            updates.push((
+                IndexKey::ExtensionOrder {
+                    branch: branch.clone(),
+                    revision,
+                    ordinal,
+                },
+                entry.clone(),
+            ));
+            updates.push((
+                IndexKey::ExtensionKind {
+                    branch: branch.clone(),
+                    kind: kind.clone(),
+                    revision,
+                    ordinal,
+                },
+                entry.clone(),
+            ));
+            for key in &extension.record.index_keys {
+                updates.push((
+                    IndexKey::ExtensionKey {
+                        branch: branch.clone(),
+                        kind: kind.clone(),
+                        key_hash: IndexKey::extension_key_hash(key),
+                        revision,
+                        ordinal,
+                    },
+                    entry.clone(),
+                ));
+            }
+            updates.push((
+                IndexKey::ExtensionRecord {
+                    branch,
+                    record_hash,
+                },
+                entry,
+            ));
+            continue;
+        }
+
+        let raw_value = serde_json::to_vec(&crate::extension::IndexedExtensionValue {
             branch_id: branch.clone(),
             revision,
             ordinal,
@@ -847,23 +921,7 @@ fn extension_index_updates(
                 "failed to encode Pact extension index value: {error}"
             ))
         })?;
-        updates.push((
-            IndexKey::ExtensionOrder {
-                branch: branch.clone(),
-                revision,
-                ordinal,
-            },
-            value.clone(),
-        ));
-        updates.push((
-            IndexKey::ExtensionKind {
-                branch: branch.clone(),
-                kind: kind.clone(),
-                revision,
-                ordinal,
-            },
-            value.clone(),
-        ));
+        let compressed_value = super::codec::compressed_payload(&raw_value)?;
         let locator = serde_json::to_vec(&crate::extension::IndexedExtensionLocator {
             record_id: extension.record.record_id.clone(),
         })
@@ -872,6 +930,23 @@ fn extension_index_updates(
                 "failed to encode Pact extension index locator: {error}"
             ))
         })?;
+        updates.push((
+            IndexKey::ExtensionOrder {
+                branch: branch.clone(),
+                revision,
+                ordinal,
+            },
+            locator.clone(),
+        ));
+        updates.push((
+            IndexKey::ExtensionKind {
+                branch: branch.clone(),
+                kind: kind.clone(),
+                revision,
+                ordinal,
+            },
+            locator.clone(),
+        ));
         for key in &extension.record.index_keys {
             updates.push((
                 IndexKey::ExtensionKey {
@@ -889,7 +964,7 @@ fn extension_index_updates(
                 branch,
                 record_hash,
             },
-            value,
+            compressed_value,
         ));
     }
     Ok(())
@@ -978,8 +1053,13 @@ pub(crate) fn build_transaction_index(
             transaction.trace.to_rev.to_le_bytes().to_vec(),
         ));
     }
+    let extension_ref_target = transaction
+        .head_checkpoint
+        .is_none()
+        .then_some((transaction.branch_id.as_str(), transaction.trace.to_rev));
     extension_index_updates(
         &crate::extension::indexed_records_from_transaction(transaction)?,
+        extension_ref_target,
         &mut updates,
     )?;
     content_index_updates(
@@ -1550,7 +1630,11 @@ pub(crate) fn stage_append_index<'a>(
         (IndexKey::SearchChangeFacet, vec![1]),
         (IndexKey::Metadata, inputs.metadata.encode()?),
     ];
-    extension_index_updates(inputs.extensions, &mut updates)?;
+    extension_index_updates(
+        inputs.extensions,
+        Some((branch, inputs.revision)),
+        &mut updates,
+    )?;
     content_index_updates(
         inputs.new_content,
         inputs.body_addresses,

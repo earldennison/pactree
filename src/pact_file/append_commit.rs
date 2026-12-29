@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::append_prepare::PreparedTransaction;
-use super::append_state::AppendState;
+use super::append_state::{AppendHead, AppendState};
 use super::backend::{IoCounterSet, IoCounters};
 use super::codec::{
     COMMIT_RECORD_BYTES, CommitMarker, ContentManifest, RECORD_FLAG_ZSTD, RECORD_HEADER_BYTES,
@@ -116,6 +116,7 @@ pub(crate) fn tail_is_unpublished_candidate(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublishReceipt {
     pub(crate) generation: u64,
+    pub(crate) platform_id: (u64, u128),
     pub(crate) transaction_address: u64,
     pub(crate) index_root_address: u64,
     pub(crate) committed_len: u64,
@@ -183,6 +184,29 @@ pub(crate) fn publish(
     counters: &IoCounterSet,
     fault: Option<FaultPoint>,
 ) -> Result<PublishReceipt, PublishError> {
+    publish_head(
+        canonical,
+        pinned,
+        &mut state.head,
+        &state.dangling_relations,
+        prepared,
+        options,
+        counters,
+        fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_head(
+    canonical: &Path,
+    pinned: &PinnedFile,
+    state: &mut AppendHead,
+    dangling_relations: &[(String, String)],
+    prepared: &PreparedTransaction,
+    options: &PactMemoryOptions,
+    counters: &IoCounterSet,
+    fault: Option<FaultPoint>,
+) -> Result<PublishReceipt, PublishError> {
     let snapshot = &pinned.snapshot;
     state.verify_pinned(snapshot)?;
     if prepared.from_revision != state.head_revision {
@@ -243,6 +267,9 @@ pub(crate) fn publish(
         watermark,
         options.io_chunk_bytes,
     )?;
+    // On Windows, tail recovery over a live mapped reader replaces the file handle,
+    // so capture the post-recovery identity of the file actually written and synced.
+    let published_platform_id = crate::file_identity::file_id(&file)?;
 
     let mut records = RecordSpool::create(options.io_chunk_bytes)?;
     let shell = PactTransaction::delta(
@@ -358,7 +385,7 @@ pub(crate) fn publish(
             manifest_addresses: &manifest_addresses,
             in_flight_bytes: options.in_flight_bytes,
             io_chunk_bytes: options.io_chunk_bytes,
-            dangling_relations: &state.dangling_relations,
+            dangling_relations,
             order_repair: prepared.order_repair.as_ref(),
         },
     )?;
@@ -513,6 +540,7 @@ pub(crate) fn publish(
     );
     Ok(PublishReceipt {
         generation,
+        platform_id: published_platform_id,
         transaction_address: watermark,
         index_root_address,
         committed_len,

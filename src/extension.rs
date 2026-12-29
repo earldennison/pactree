@@ -111,6 +111,8 @@ pub struct PactExtensionRow {
     pub revision: u64,
     pub transaction_id: String,
     pub ordinal: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ns: Option<u64>,
     pub record: PactExtensionRecord,
 }
 
@@ -199,6 +201,17 @@ pub(crate) struct IndexedExtensionRecord {
     pub(crate) ordinal: u64,
     pub(crate) transaction_id: String,
     pub(crate) record: PactExtensionRecord,
+}
+
+pub(crate) fn stamp_extension_timestamps_with<F: FnMut() -> u64>(
+    records: &mut [PactExtensionRecord],
+    mut next_ts: F,
+) {
+    for record in records {
+        if record.created_at_ns.is_none() {
+            record.created_at_ns = Some(next_ts());
+        }
+    }
 }
 
 pub(crate) fn validate_extension_batch(records: &[PactExtensionRecord]) -> PactResult<()> {
