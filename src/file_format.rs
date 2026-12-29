@@ -224,7 +224,8 @@ use record_codec::{
     object_looks_like_pact_ref,
 };
 pub use scan::{
-    ScanMode, ScannedFile, ScannedRecord, scan_file, scan_file_with_mode, scan_pact_file,
+    ScanMode, ScannedFile, ScannedRecord, clear_scan_cache, scan_cache_retained_bytes, scan_file,
+    scan_file_with_mode, scan_pact_file,
 };
 use scan::{
     invalidate_scan_cache, scan_cache_snapshot, scan_file_cached, scan_file_page_summary_from_path,

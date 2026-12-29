@@ -24,6 +24,10 @@ use crate::memory::PactMemoryOptions;
 #[cfg(test)]
 mod tests;
 
+mod reachability;
+
+use reachability::{BatchCatalog, count_reachable_pages, live_roots};
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MaintenancePolicy {
     pub(crate) max_derived_amplification_permille: u64,
@@ -68,36 +72,29 @@ pub(crate) fn assess(
     let committed = usize::try_from(snapshot.committed_len())
         .map_err(|_| PactError::corrupt("Pact committed length exceeds platform limits"))?;
     let mut index_pages = 0_u64;
+    let mut catalog = BatchCatalog::new(options.scratch_cache_bytes);
     let mut hot_segments = std::collections::BTreeSet::new();
-
-    let mut live_roots = vec![snapshot.index_root()];
-    let mut region_is_baseline = false;
     let mut position = HEADER_BYTES;
     while position < committed {
+        let offset = position as u64;
         let record = read_record(&mapping[..committed], &mut position)?;
-        match record.kind {
-            RecordKind::Transaction => {
-                region_is_baseline = transaction_record_is_baseline(record.payload);
-            }
-            RecordKind::CompactTransaction => region_is_baseline = false,
-            RecordKind::IndexPage => {
-                index_pages += super::codec::index_page_batch_page_count(record.payload)? as u64;
-                hot_segments.insert(record.generation);
-            }
-            RecordKind::IndexDelta => {
-                if region_is_baseline && record.payload.len() == 8 {
-                    let mut raw = [0_u8; 8];
-                    raw.copy_from_slice(record.payload);
-                    let root = u64::from_le_bytes(raw);
-                    if root != snapshot.index_root() {
-                        live_roots.push(root);
-                    }
-                }
-            }
-            _ => {}
+        if record.kind == RecordKind::IndexPage {
+            let count = super::codec::index_page_batch_page_count(record.payload)?;
+            catalog.add_batch(offset, count)?;
+            index_pages = index_pages
+                .checked_add(count as u64)
+                .ok_or_else(|| PactError::corrupt("Pact physical page count overflow"))?;
+            hot_segments.insert(record.generation);
         }
     }
-    let reachable_index_pages = count_reachable_pages(snapshot, &live_roots, options)?;
+    let reachable_index_pages = count_reachable_pages(
+        snapshot,
+        &mapping[..committed],
+        live_roots(&mapping[..committed], snapshot.index_root()),
+        catalog,
+        options,
+    )?
+    .pages;
     let dead_pages = index_pages.saturating_sub(reachable_index_pages);
     let dead_page_permille = if index_pages == 0 {
         0
@@ -132,33 +129,6 @@ pub(crate) fn assess(
         needed: !reasons.is_empty(),
         reasons,
     })
-}
-
-fn count_reachable_pages(
-    snapshot: &Snapshot,
-    roots: &[u64],
-    options: &PactMemoryOptions,
-) -> PactResult<u64> {
-    let mut scratch =
-        ScratchPages::create(None, options.io_chunk_bytes, options.scratch_cache_bytes)?;
-    let mut visited = CowBTree::from_root(None);
-    let mut stack = roots.to_vec();
-    let mut count = 0_u64;
-    while let Some(address) = stack.pop() {
-        let key = address.to_be_bytes().to_vec();
-        if visited.get(&scratch, &key)?.is_some() {
-            continue;
-        }
-        (visited, _) = visited.insert(&mut scratch, key, Vec::new())?;
-        count += 1;
-        let page = snapshot.read_page(address)?;
-        for reference in page_references(&page)? {
-            if visited.get(&scratch, &reference.to_be_bytes())?.is_none() {
-                stack.push(reference);
-            }
-        }
-    }
-    Ok(count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

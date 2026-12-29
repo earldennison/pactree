@@ -1081,7 +1081,7 @@ pub(crate) fn content_chunks(payload: &[u8], body_is_bytes: bool) -> Vec<&[u8]> 
     payload.chunks(BYTE_CHUNK).collect()
 }
 
-fn compressed_payload(payload: &[u8]) -> PactResult<Vec<u8>> {
+pub(crate) fn compressed_payload(payload: &[u8]) -> PactResult<Vec<u8>> {
     let compressed = zstd::bulk::compress(payload, 3)
         .map_err(|error| PactError::codec(format!("compress Pact semantic record: {error}")))?;
     if compressed.len().saturating_add(4) >= payload.len() {

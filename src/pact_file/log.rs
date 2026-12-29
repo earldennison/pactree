@@ -32,6 +32,8 @@ pub(crate) enum FaultPoint {
     DataSynced,
     RootSlotWritten,
     RootSynced,
+    #[cfg(test)]
+    BeforeNeutralReceiptRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]

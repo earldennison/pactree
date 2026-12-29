@@ -1,11 +1,92 @@
+use std::collections::BTreeMap;
+
 use crate::error::{PactError, PactResult};
 use crate::extension::{
     IndexedExtensionLocator, IndexedExtensionValue, PACT_EXTENSION_PAGE_SCHEMA,
-    PactExtensionCursor, PactExtensionPage, PactExtensionRow,
+    PactExtensionCursor, PactExtensionPage, PactExtensionRecord, PactExtensionRow,
 };
 
-use super::index::IndexKey;
+use super::index::{EXTENSION_REF_MAGIC, IndexKey, decode_extension_ref};
 use super::snapshot::Snapshot;
+
+const MAX_CACHED_EXTENSION_REVISIONS: usize = 16;
+
+#[derive(Default)]
+pub(crate) struct ExtensionTxCache {
+    entries: BTreeMap<u64, (String, Vec<PactExtensionRecord>)>,
+}
+
+impl ExtensionTxCache {
+    fn get_or_load(
+        &mut self,
+        snapshot: &Snapshot,
+        branch: &str,
+        revision: u64,
+    ) -> PactResult<&(String, Vec<PactExtensionRecord>)> {
+        if !self.entries.contains_key(&revision) {
+            if self.entries.len() >= MAX_CACHED_EXTENSION_REVISIONS {
+                self.entries.clear();
+            }
+            let loaded = snapshot.extension_records_at_revision(branch, revision)?;
+            self.entries.insert(revision, loaded);
+        }
+        self.entries.get(&revision).ok_or_else(|| {
+            PactError::internal("cached Pact extension revision missing after insert")
+        })
+    }
+}
+
+fn resolve_direct_value(
+    snapshot: &Snapshot,
+    branch: &str,
+    value: &[u8],
+    cache: &mut ExtensionTxCache,
+) -> PactResult<PactExtensionRow> {
+    if let Some((revision, ordinal)) = decode_extension_ref(value)? {
+        let (transaction_id, records) = cache.get_or_load(snapshot, branch, revision)?;
+        let record = records
+            .get(ordinal as usize)
+            .cloned()
+            .ok_or_else(|| PactError::corrupt("Pact extension reference ordinal out of bounds"))?;
+        let created_at_ns = record.created_at_ns;
+        return Ok(PactExtensionRow {
+            branch_id: branch.to_string(),
+            revision,
+            transaction_id: transaction_id.clone(),
+            ordinal: u64::from(ordinal),
+            created_at_ns,
+            record,
+        });
+    }
+    let decoded = super::codec::decompressed_payload(value)?;
+    let indexed = serde_json::from_slice::<IndexedExtensionValue>(&decoded).map_err(|error| {
+        PactError::corrupt(format!("invalid Pact extension index value: {error}"))
+    })?;
+    let created_at_ns = indexed.record.created_at_ns;
+    Ok(PactExtensionRow {
+        branch_id: indexed.branch_id,
+        revision: indexed.revision,
+        transaction_id: indexed.transaction_id,
+        ordinal: indexed.ordinal,
+        created_at_ns,
+        record: indexed.record,
+    })
+}
+
+pub(crate) fn resolve_index_value(
+    snapshot: &Snapshot,
+    branch: &str,
+    value: &[u8],
+    cache: &mut ExtensionTxCache,
+) -> PactResult<PactExtensionRow> {
+    if value.starts_with(EXTENSION_REF_MAGIC) || value.starts_with(b"PZS2") {
+        return resolve_direct_value(snapshot, branch, value, cache);
+    }
+    if let Ok(locator) = serde_json::from_slice::<IndexedExtensionLocator>(value) {
+        return record_at_with_cache(snapshot, branch, &locator.record_id, None, cache);
+    }
+    resolve_direct_value(snapshot, branch, value, cache)
+}
 
 pub(crate) struct ExtensionWindow<'a> {
     pub kind: Option<&'a str>,
@@ -39,6 +120,7 @@ pub(crate) fn window(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn window_at(
     snapshot: &Snapshot,
     branch: &str,
@@ -82,10 +164,12 @@ pub(crate) fn window_at(
             anchor.revision, head
         )));
     }
+    let mut cache = ExtensionTxCache::default();
     if let Some(anchor) = anchor {
-        let anchored = record(snapshot, branch, &anchor.record_id).map_err(|_| {
-            PactError::invalid("Pact extension cursor record is not present at this head")
-        })?;
+        let anchored = record_at_with_cache(snapshot, branch, &anchor.record_id, None, &mut cache)
+            .map_err(|_| {
+                PactError::invalid("Pact extension cursor record is not present at this head")
+            })?;
         if anchored.revision != anchor.revision || anchored.ordinal != anchor.ordinal {
             return Err(PactError::invalid(
                 "Pact extension cursor does not match the indexed record position",
@@ -115,46 +199,36 @@ pub(crate) fn window_at(
     let entries = snapshot.index_range(&start, &end, limit + 2, reverse)?;
     let mut rows = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        let (revision, ordinal) = extension_position(&IndexKey::decode(&key)?)?;
-        let row = if index_key.is_some() {
-            let locator =
-                serde_json::from_slice::<IndexedExtensionLocator>(&value).map_err(|error| {
-                    PactError::corrupt(format!(
-                        "invalid Pact extension secondary-index locator: {error}"
-                    ))
-                })?;
-            let row = record(snapshot, branch, &locator.record_id)?;
-            if row.revision != revision || row.ordinal != ordinal {
-                return Err(PactError::corrupt(
-                    "Pact extension secondary index points at another logical position",
-                ));
-            }
-            row
-        } else {
-            let indexed =
-                serde_json::from_slice::<IndexedExtensionValue>(&value).map_err(|error| {
-                    PactError::corrupt(format!("invalid Pact extension index value: {error}"))
-                })?;
-            PactExtensionRow {
-                branch_id: branch.to_string(),
-                revision,
-                transaction_id: indexed.transaction_id,
-                ordinal,
-                record: indexed.record,
-            }
-        };
         if anchor_key
             .as_ref()
             .is_some_and(|anchor_key| anchor_key == &key)
         {
             continue;
         }
+        let (revision, ordinal) = extension_position(&IndexKey::decode(&key)?)?;
+        let mut row = resolve_index_value(snapshot, branch, &value, &mut cache)?;
+        if row.revision != revision || row.ordinal != ordinal {
+            return Err(PactError::corrupt(
+                "Pact extension index points at another logical position",
+            ));
+        }
+        if let Some(kind) = kind
+            && row.record.kind != kind
+        {
+            return Err(PactError::corrupt(
+                "Pact extension index points at another kind",
+            ));
+        }
+        row.branch_id = branch.to_string();
         if let Some(index_key) = index_key
             && !row.record.index_keys.iter().any(|key| key == index_key)
         {
             continue;
         }
         rows.push(row);
+        if rows.len() > limit {
+            break;
+        }
     }
     let has_more = rows.len() > limit;
     rows.truncate(limit);
@@ -274,6 +348,17 @@ pub(crate) fn record_at(
     record_id: &str,
     at_revision: Option<u64>,
 ) -> PactResult<PactExtensionRow> {
+    let mut cache = ExtensionTxCache::default();
+    record_at_with_cache(snapshot, branch, record_id, at_revision, &mut cache)
+}
+
+fn record_at_with_cache(
+    snapshot: &Snapshot,
+    branch: &str,
+    record_id: &str,
+    at_revision: Option<u64>,
+    cache: &mut ExtensionTxCache,
+) -> PactResult<PactExtensionRow> {
     let branch_head = snapshot
         .branch_head(branch)?
         .ok_or_else(|| PactError::not_found(format!("branch not found: {branch}")))?;
@@ -289,23 +374,12 @@ pub(crate) fn record_at(
     let value = snapshot
         .index_value(&key)?
         .ok_or_else(|| PactError::not_found(format!("extension record not found: {record_id}")))?;
-    let indexed = serde_json::from_slice::<IndexedExtensionValue>(&value).map_err(|error| {
-        PactError::corrupt(format!(
-            "invalid Pact extension record index value: {error}"
-        ))
-    })?;
-    if indexed.branch_id != branch || indexed.record.record_id != record_id {
+    let row = resolve_direct_value(snapshot, branch, &value, cache)?;
+    if row.branch_id != branch || row.record.record_id != record_id {
         return Err(PactError::corrupt(
             "Pact extension record hash collision or mismatched index value",
         ));
     }
-    let row = PactExtensionRow {
-        branch_id: indexed.branch_id,
-        revision: indexed.revision,
-        transaction_id: indexed.transaction_id,
-        ordinal: indexed.ordinal,
-        record: indexed.record,
-    };
     if at_revision.is_some_and(|revision| row.revision > revision) {
         return Err(PactError::not_found(format!(
             "extension record not visible at requested revision: {record_id}"

@@ -66,6 +66,24 @@ impl core::marker::Unpin for pactree::append_writer::PactAppendBatch
 impl core::marker::UnsafeUnpin for pactree::append_writer::PactAppendBatch
 impl core::panic::unwind_safe::RefUnwindSafe for pactree::append_writer::PactAppendBatch
 impl core::panic::unwind_safe::UnwindSafe for pactree::append_writer::PactAppendBatch
+pub struct pactree::append_writer::PactAppendExtensionBatch
+pub pactree::append_writer::PactAppendExtensionBatch::batch_id: alloc::string::String
+pub pactree::append_writer::PactAppendExtensionBatch::checkpoint: core::option::Option<alloc::string::String>
+pub pactree::append_writer::PactAppendExtensionBatch::expected: pactree::append_writer::PactFileVersion
+pub pactree::append_writer::PactAppendExtensionBatch::previous_checkpoint: core::option::Option<alloc::string::String>
+pub pactree::append_writer::PactAppendExtensionBatch::records: alloc::vec::Vec<pactree::PactExtensionRecord>
+pub pactree::append_writer::PactAppendExtensionBatch::source: alloc::string::String
+impl core::clone::Clone for pactree::PactAppendExtensionBatch
+pub fn pactree::PactAppendExtensionBatch::clone(&self) -> pactree::PactAppendExtensionBatch
+impl core::fmt::Debug for pactree::PactAppendExtensionBatch
+pub fn pactree::PactAppendExtensionBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for pactree::PactAppendExtensionBatch
+impl core::marker::Send for pactree::PactAppendExtensionBatch
+impl core::marker::Sync for pactree::PactAppendExtensionBatch
+impl core::marker::Unpin for pactree::PactAppendExtensionBatch
+impl core::marker::UnsafeUnpin for pactree::PactAppendExtensionBatch
+impl core::panic::unwind_safe::RefUnwindSafe for pactree::PactAppendExtensionBatch
+impl core::panic::unwind_safe::UnwindSafe for pactree::PactAppendExtensionBatch
 pub struct pactree::append_writer::PactAppendMessage
 pub pactree::append_writer::PactAppendMessage::aux: pactree::components::PactAttrs
 pub pactree::append_writer::PactAppendMessage::parts: alloc::vec::Vec<pactree::components::Component>
@@ -142,6 +160,8 @@ pub fn pactree::append_writer::PactAppendWriter::path(&self) -> &std::path::Path
 pub fn pactree::append_writer::PactAppendWriter::repair_message_order(&mut self) -> core::result::Result<pactree::append_writer::PactMessageOrderRepair, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut self, bool)
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
+impl pactree::append_writer::PactAppendWriter
+pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter
@@ -215,6 +235,8 @@ impl core::marker::UnsafeUnpin for pactree::append_writer::PactMessageOrderRepai
 impl core::panic::unwind_safe::RefUnwindSafe for pactree::append_writer::PactMessageOrderRepair
 impl core::panic::unwind_safe::UnwindSafe for pactree::append_writer::PactMessageOrderRepair
 pub const pactree::append_writer::PACT_APPEND_CAPABILITY: &str
+pub const pactree::append_writer::PACT_APPEND_EXTENSIONS_CAPABILITY: &str
+pub const pactree::append_writer::PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA: &str
 pub const pactree::append_writer::PACT_APPEND_RECEIPT_KIND: &str
 pub const pactree::append_writer::PACT_APPEND_REQUEST_SCHEMA: &str
 pub const pactree::append_writer::PACT_MESSAGE_ORDER_REPAIR_MARKER: &str
@@ -3439,6 +3461,7 @@ pub const pactree::file_format::DEFAULT_FREEZE_CYCLE_INTERVAL: u64
 pub const pactree::file_format::PACT_FILE_HEAD_SCHEMA: &str
 pub const pactree::file_format::PACT_FILE_PROJECTION_SCHEMA: &str
 pub const pactree::file_format::PACT_FILE_SCHEMA: &str
+pub fn pactree::file_format::clear_scan_cache()
 pub fn pactree::file_format::file_append_commit_json(&std::path::Path, &str, &str) -> pactree::error::PactResult<alloc::string::String>
 pub fn pactree::file_format::file_append_commit_record(&std::path::Path, &pactree::file_format::CommitRecord, &[serde_json::value::Value]) -> pactree::error::PactResult<pactree::file_format::PactFileManifest>
 pub fn pactree::file_format::file_append_commit_record_with_content(&std::path::Path, &pactree::file_format::CommitRecord, &[serde_json::value::Value], &pactree::store::model::ContentStore) -> pactree::error::PactResult<pactree::file_format::PactFileManifest>
@@ -3524,6 +3547,7 @@ pub fn pactree::file_format::file_view_rebase_json(&std::path::Path, &str, usize
 pub fn pactree::file_format::parse_pact_range(&str) -> pactree::error::PactResult<pactree::file_format::PactFileRange>
 pub fn pactree::file_format::project_delta_overlay(core::option::Option<&std::path::Path>, &pactree::store::model::ContextTreeLedger, core::option::Option<&str>, &pactree::file_format::ParentResolverConfig) -> pactree::error::PactResult<pactree::file_format::DeltaProjection>
 pub fn pactree::file_format::project_with_parents(core::option::Option<&std::path::Path>, &pactree::store::model::ContextTreeLedger, &str, core::option::Option<u64>, pactree::file_format::ParentAwareScope, &pactree::file_format::ParentResolverConfig) -> pactree::error::PactResult<pactree::file_format::ParentAwareProjection>
+pub fn pactree::file_format::scan_cache_retained_bytes() -> usize
 pub fn pactree::file_format::scan_file(&[u8], bool) -> pactree::file_format::ScannedFile
 pub fn pactree::file_format::scan_file_with_mode(&[u8], pactree::file_format::ScanMode) -> pactree::file_format::ScannedFile
 pub fn pactree::file_format::scan_pact_file(&std::path::Path, bool) -> pactree::error::PactResult<alloc::sync::Arc<pactree::file_format::ScannedFile>>
@@ -6021,6 +6045,24 @@ impl core::marker::Unpin for pactree::append_writer::PactAppendBatch
 impl core::marker::UnsafeUnpin for pactree::append_writer::PactAppendBatch
 impl core::panic::unwind_safe::RefUnwindSafe for pactree::append_writer::PactAppendBatch
 impl core::panic::unwind_safe::UnwindSafe for pactree::append_writer::PactAppendBatch
+pub struct pactree::PactAppendExtensionBatch
+pub pactree::PactAppendExtensionBatch::batch_id: alloc::string::String
+pub pactree::PactAppendExtensionBatch::checkpoint: core::option::Option<alloc::string::String>
+pub pactree::PactAppendExtensionBatch::expected: pactree::append_writer::PactFileVersion
+pub pactree::PactAppendExtensionBatch::previous_checkpoint: core::option::Option<alloc::string::String>
+pub pactree::PactAppendExtensionBatch::records: alloc::vec::Vec<pactree::PactExtensionRecord>
+pub pactree::PactAppendExtensionBatch::source: alloc::string::String
+impl core::clone::Clone for pactree::PactAppendExtensionBatch
+pub fn pactree::PactAppendExtensionBatch::clone(&self) -> pactree::PactAppendExtensionBatch
+impl core::fmt::Debug for pactree::PactAppendExtensionBatch
+pub fn pactree::PactAppendExtensionBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for pactree::PactAppendExtensionBatch
+impl core::marker::Send for pactree::PactAppendExtensionBatch
+impl core::marker::Sync for pactree::PactAppendExtensionBatch
+impl core::marker::Unpin for pactree::PactAppendExtensionBatch
+impl core::marker::UnsafeUnpin for pactree::PactAppendExtensionBatch
+impl core::panic::unwind_safe::RefUnwindSafe for pactree::PactAppendExtensionBatch
+impl core::panic::unwind_safe::UnwindSafe for pactree::PactAppendExtensionBatch
 pub struct pactree::PactAppendMessage
 pub pactree::PactAppendMessage::aux: pactree::components::PactAttrs
 pub pactree::PactAppendMessage::parts: alloc::vec::Vec<pactree::components::Component>
@@ -6097,6 +6139,8 @@ pub fn pactree::append_writer::PactAppendWriter::path(&self) -> &std::path::Path
 pub fn pactree::append_writer::PactAppendWriter::repair_message_order(&mut self) -> core::result::Result<pactree::append_writer::PactMessageOrderRepair, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut self, bool)
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
+impl pactree::append_writer::PactAppendWriter
+pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter
@@ -6257,6 +6301,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for pactree::PactExtensionRecord
 impl core::panic::unwind_safe::UnwindSafe for pactree::PactExtensionRecord
 pub struct pactree::PactExtensionRow
 pub pactree::PactExtensionRow::branch_id: alloc::string::String
+pub pactree::PactExtensionRow::created_at_ns: core::option::Option<u64>
 pub pactree::PactExtensionRow::ordinal: u64
 pub pactree::PactExtensionRow::record: pactree::PactExtensionRecord
 pub pactree::PactExtensionRow::revision: u64
@@ -7009,6 +7054,8 @@ pub const pactree::DEFAULT_PAYLOAD_INLINE_LIMIT_BYTES: usize
 pub const pactree::DEFAULT_PREVIEW_INLINE_LIMIT_BYTES: usize
 pub const pactree::NORMALIZED_SCHEMA: &str
 pub const pactree::PACT_APPEND_CAPABILITY: &str
+pub const pactree::PACT_APPEND_EXTENSIONS_CAPABILITY: &str
+pub const pactree::PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA: &str
 pub const pactree::PACT_APPEND_RECEIPT_KIND: &str
 pub const pactree::PACT_APPEND_REQUEST_SCHEMA: &str
 pub const pactree::PACT_COMPONENT_ESCAPE_HATCH: &str

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::append_state::{Admission, AppendState, classify_incoming, is_shiftable};
+use super::append_state::{Admission, AppendHead, AppendState, classify_incoming, is_shiftable};
 use super::change_feed::{IndexedTextChange, content_record_bytes, text_changes_from_op};
 use super::index::{HeadMetadata, IndexKey, MESSAGE_ORDER_RANK_BITS, MessageOrderRepairPlan};
 use super::search_change_feed::{IndexedSearchChange, search_change_from_op};
@@ -116,7 +116,7 @@ impl AppendState {
         &mut self,
         snapshot: &Snapshot,
         messages: Vec<AppendMessage>,
-        extensions: Vec<crate::PactExtensionRecord>,
+        mut extensions: Vec<crate::PactExtensionRecord>,
         identity: &mut impl AuthoringIdentity,
         options: &PactMemoryOptions,
     ) -> PactResult<PreparedTransaction> {
@@ -396,6 +396,9 @@ impl AppendState {
             revision: Some(to_revision),
             ..before_ref.clone()
         };
+        crate::extension::stamp_extension_timestamps_with(&mut extensions, || {
+            identity.next_timestamp_ns()
+        });
         let public_trace = build_sealed_public_trace(SealedTraceRequest {
             root_id: &root_id,
             branch_id: &branch_id,
@@ -472,14 +475,41 @@ impl AppendState {
         order_repair: MessageOrderRepairPlan,
         marker: (String, Value),
     ) -> PactResult<PreparedTransaction> {
-        let root_id = self.root_id.clone();
-        let branch_id = self.branch_id.clone();
-        let from_revision = self.head_revision;
-        if from_revision == 0 {
+        if self.head_revision == 0 {
             return Err(PactError::internal(
                 "Pact maintenance transaction requested at revision 0",
             ));
         }
+        let mut aux = BTreeMap::new();
+        aux.insert(marker.0, marker.1);
+        self.prepare_without_context(snapshot, options, Vec::new(), aux, Some(order_repair))
+    }
+}
+
+impl AppendHead {
+    /// Append extension facts without changing context, membership, lifecycle, depth,
+    /// provider content, or message indexes. This also works at the untouched genesis.
+    pub(crate) fn prepare_extensions(
+        &self,
+        snapshot: &Snapshot,
+        options: &PactMemoryOptions,
+        records: Vec<crate::PactExtensionRecord>,
+    ) -> PactResult<PreparedTransaction> {
+        crate::extension::validate_extension_batch(&records)?;
+        self.prepare_without_context(snapshot, options, records, BTreeMap::new(), None)
+    }
+
+    fn prepare_without_context(
+        &self,
+        snapshot: &Snapshot,
+        options: &PactMemoryOptions,
+        extensions: Vec<crate::PactExtensionRecord>,
+        aux: BTreeMap<String, Value>,
+        order_repair: Option<MessageOrderRepairPlan>,
+    ) -> PactResult<PreparedTransaction> {
+        let root_id = self.root_id.clone();
+        let branch_id = self.branch_id.clone();
+        let from_revision = self.head_revision;
         let to_revision = from_revision
             .checked_add(1)
             .ok_or_else(|| PactError::unsupported("branch revision exceeds the format limit"))?;
@@ -512,8 +542,6 @@ impl AppendState {
             revision: Some(to_revision),
             ..before_ref.clone()
         };
-        let mut aux = BTreeMap::new();
-        aux.insert(marker.0, marker.1);
         let public_trace = build_sealed_public_trace(SealedTraceRequest {
             root_id: &root_id,
             branch_id: &branch_id,
@@ -523,7 +551,7 @@ impl AppendState {
             after_ref: &after_ref,
             applied: Vec::new(),
             events: &[],
-            extensions: Vec::new(),
+            extensions,
             replay_trace: None,
             aux,
         })?;
@@ -555,10 +583,12 @@ impl AppendState {
             inserted_messages: 0,
             trace_symbols,
             trace_scratch_bytes,
-            order_repair: Some(order_repair),
+            order_repair,
         })
     }
+}
 
+impl AppendState {
     fn emit_depth_shifts(&self, trace: &mut TraceSpool) -> PactResult<u64> {
         let mut emitted = 0;
         let mut turns = self.turn_pages(SHIFT_PAGE_ENTRIES);

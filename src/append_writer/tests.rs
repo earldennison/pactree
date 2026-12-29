@@ -102,6 +102,133 @@ fn message_texts(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+fn c3_evidence(writer: &PactAppendWriter, id: &str) -> super::PactAppendExtensionBatch {
+    super::PactAppendExtensionBatch {
+        source: "evidence".into(),
+        batch_id: id.into(),
+        expected: writer.version().clone(),
+        previous_checkpoint: None,
+        checkpoint: None,
+        records: vec![crate::PactExtensionRecord::new(
+            "test.evidence",
+            "test.evidence.v1",
+            id,
+            json!({"id": id}),
+        )],
+    }
+}
+
+#[test]
+fn c3_failed_rebootstrap_after_external_lifecycle_commit_blocks_both_append_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = fixture(temp.path(), 2);
+    let mut writer = open(&path);
+    writer.set_automatic_maintenance(false);
+    let mut outside = ContextTree::open_file(&path, None).unwrap();
+    let mut part = text("externally committed policy");
+    part.lifecycle.policy.ttl = Some(30);
+    outside
+        .add_message("user", vec![part], PactAttrs::new())
+        .unwrap();
+    outside.seal_staged(BoundaryKind::Adhoc).unwrap();
+    drop(outside);
+    let external_bytes = std::fs::read(&path).unwrap();
+
+    let first = writer.append_extensions(c3_evidence(&writer, "before-repin"));
+    assert!(
+        matches!(first, Err(PactAppendFailure::UnsupportedSemantics(ref why))
+        if why.contains("lifecycle")),
+        "expected refusal to admit new head: {first:?}"
+    );
+    let retry = writer.append_extensions(c3_evidence(&writer, "after-refusal"));
+    assert!(
+        matches!(retry, Err(PactAppendFailure::ResourceUnavailable(_))),
+        "failed bootstrap must not admit a neutral write: {retry:?}"
+    );
+    let message = writer.append(batch(
+        writer.version(),
+        "after-refusal",
+        None,
+        None,
+        vec![message("r", "user", "x")],
+    ));
+    assert!(
+        matches!(message, Err(PactAppendFailure::ResourceUnavailable(_))),
+        "failed bootstrap must not admit a message write: {message:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), external_bytes);
+}
+
+#[test]
+fn c3_mixed_append_preserves_persisted_depth_mode_until_message_and_survives_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = fixture(temp.path(), 2);
+    let mut writer = PactAppendWriter::open_with_options(
+        &path,
+        "main",
+        PactMemoryOptions::default(),
+        PactAppendOptions {
+            derived_depth: true,
+        },
+    )
+    .unwrap();
+    writer.set_automatic_maintenance(false);
+    let first = c3_evidence(&writer, "before-message");
+    let committed = writer
+        .append_extensions(first.clone())
+        .unwrap()
+        .receipt()
+        .clone();
+    assert!(
+        !writer
+            .pinned
+            .snapshot
+            .latest_transaction()
+            .unwrap()
+            .ledger_delta
+            .unwrap()
+            .derived_depth
+    );
+    append_rounds(&mut writer, 0..1);
+    let second = c3_evidence(&writer, "after-message");
+    let second_receipt = writer
+        .append_extensions(second.clone())
+        .unwrap()
+        .receipt()
+        .clone();
+    assert!(
+        writer
+            .pinned
+            .snapshot
+            .latest_transaction()
+            .unwrap()
+            .ledger_delta
+            .unwrap()
+            .derived_depth
+    );
+    append_rounds(&mut writer, 1..2);
+    let depths = turn_depths(&path);
+    assert_eq!(depths.len(), 6);
+    for (index, (_, _, depth, _)) in depths.iter().enumerate() {
+        assert_eq!(*depth, Some((5 - index) as i32));
+    }
+    let version = writer.version().clone();
+    writer.close();
+    let mut reopened = open(&path);
+    reopened.set_automatic_maintenance(false);
+    assert_eq!(
+        reopened.append_extensions(first).unwrap(),
+        PactAppendOutcome::AlreadyCommitted(committed)
+    );
+    assert_eq!(
+        reopened.append_extensions(second).unwrap(),
+        PactAppendOutcome::AlreadyCommitted(second_receipt)
+    );
+    assert_eq!(reopened.version(), &version);
+    assert_eq!(reopened.checkpoint("lens").unwrap().as_deref(), Some("c1"));
+    assert_eq!(turn_depths(&path), depths);
+}
+
 #[test]
 fn bounded_append_without_state_returns_resource_unavailable_without_writes() {
     let temp = tempfile::tempdir().expect("tempdir");
