@@ -31,7 +31,7 @@ mod tests;
 mod extensions;
 pub use extensions::{
     PACT_APPEND_EXTENSIONS_CAPABILITY, PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA,
-    PactAppendExtensionBatch,
+    PactAppendExtensionBatch, PactAppendExtensionOutcome,
 };
 
 pub const PACT_APPEND_RECEIPT_KIND: &str = "pactree.append.receipt.v1";

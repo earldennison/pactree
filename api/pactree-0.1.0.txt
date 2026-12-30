@@ -1,5 +1,28 @@
 pub mod pactree
 pub mod pactree::append_writer
+pub enum pactree::append_writer::PactAppendExtensionOutcome
+pub pactree::append_writer::PactAppendExtensionOutcome::AlreadyCommitted(pactree::append_writer::PactAppendReceipt)
+pub pactree::append_writer::PactAppendExtensionOutcome::Committed(pactree::append_writer::PactAppendReceipt)
+pub pactree::append_writer::PactAppendExtensionOutcome::RecordsAlreadyPresent
+pub pactree::append_writer::PactAppendExtensionOutcome::RecordsAlreadyPresent::row_ids: alloc::vec::Vec<alloc::string::String>
+pub pactree::append_writer::PactAppendExtensionOutcome::RecordsAlreadyPresent::version: pactree::append_writer::PactFileVersion
+impl pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::receipt(&self) -> core::option::Option<&pactree::append_writer::PactAppendReceipt>
+impl core::clone::Clone for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::clone(&self) -> pactree::PactAppendExtensionOutcome
+impl core::cmp::Eq for pactree::PactAppendExtensionOutcome
+impl core::cmp::PartialEq for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::eq(&self, &pactree::PactAppendExtensionOutcome) -> bool
+impl core::fmt::Debug for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for pactree::PactAppendExtensionOutcome
+impl core::marker::Freeze for pactree::PactAppendExtensionOutcome
+impl core::marker::Send for pactree::PactAppendExtensionOutcome
+impl core::marker::Sync for pactree::PactAppendExtensionOutcome
+impl core::marker::Unpin for pactree::PactAppendExtensionOutcome
+impl core::marker::UnsafeUnpin for pactree::PactAppendExtensionOutcome
+impl core::panic::unwind_safe::RefUnwindSafe for pactree::PactAppendExtensionOutcome
+impl core::panic::unwind_safe::UnwindSafe for pactree::PactAppendExtensionOutcome
 pub enum pactree::append_writer::PactAppendFailure
 pub pactree::append_writer::PactAppendFailure::Cancelled
 pub pactree::append_writer::PactAppendFailure::Conflict
@@ -163,7 +186,8 @@ pub fn pactree::append_writer::PactAppendWriter::repair_message_order(&mut self)
 pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut self, bool)
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
 impl pactree::append_writer::PactAppendWriter
-pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::PactAppendExtensionOutcome, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter
@@ -4933,6 +4957,29 @@ impl core::marker::Unpin for pactree::MutationValidationError
 impl core::marker::UnsafeUnpin for pactree::MutationValidationError
 impl core::panic::unwind_safe::RefUnwindSafe for pactree::MutationValidationError
 impl core::panic::unwind_safe::UnwindSafe for pactree::MutationValidationError
+pub enum pactree::PactAppendExtensionOutcome
+pub pactree::PactAppendExtensionOutcome::AlreadyCommitted(pactree::append_writer::PactAppendReceipt)
+pub pactree::PactAppendExtensionOutcome::Committed(pactree::append_writer::PactAppendReceipt)
+pub pactree::PactAppendExtensionOutcome::RecordsAlreadyPresent
+pub pactree::PactAppendExtensionOutcome::RecordsAlreadyPresent::row_ids: alloc::vec::Vec<alloc::string::String>
+pub pactree::PactAppendExtensionOutcome::RecordsAlreadyPresent::version: pactree::append_writer::PactFileVersion
+impl pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::receipt(&self) -> core::option::Option<&pactree::append_writer::PactAppendReceipt>
+impl core::clone::Clone for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::clone(&self) -> pactree::PactAppendExtensionOutcome
+impl core::cmp::Eq for pactree::PactAppendExtensionOutcome
+impl core::cmp::PartialEq for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::eq(&self, &pactree::PactAppendExtensionOutcome) -> bool
+impl core::fmt::Debug for pactree::PactAppendExtensionOutcome
+pub fn pactree::PactAppendExtensionOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for pactree::PactAppendExtensionOutcome
+impl core::marker::Freeze for pactree::PactAppendExtensionOutcome
+impl core::marker::Send for pactree::PactAppendExtensionOutcome
+impl core::marker::Sync for pactree::PactAppendExtensionOutcome
+impl core::marker::Unpin for pactree::PactAppendExtensionOutcome
+impl core::marker::UnsafeUnpin for pactree::PactAppendExtensionOutcome
+impl core::panic::unwind_safe::RefUnwindSafe for pactree::PactAppendExtensionOutcome
+impl core::panic::unwind_safe::UnwindSafe for pactree::PactAppendExtensionOutcome
 pub enum pactree::PactAppendFailure
 pub pactree::PactAppendFailure::Cancelled
 pub pactree::PactAppendFailure::Conflict
@@ -6150,7 +6197,8 @@ pub fn pactree::append_writer::PactAppendWriter::repair_message_order(&mut self)
 pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut self, bool)
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
 impl pactree::append_writer::PactAppendWriter
-pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::PactAppendExtensionOutcome, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter

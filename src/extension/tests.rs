@@ -593,7 +593,7 @@ fn extension_records_auto_stamp_created_at_ns_across_append_and_stage() {
         .expect("idempotent retry");
     assert_eq!(
         retry,
-        crate::PactAppendOutcome::AlreadyCommitted(first.receipt().clone())
+        crate::PactAppendExtensionOutcome::AlreadyCommitted(first.receipt().unwrap().clone())
     );
     append_writer.close();
 

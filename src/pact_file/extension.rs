@@ -352,7 +352,7 @@ pub(crate) fn record_at(
     record_at_with_cache(snapshot, branch, record_id, at_revision, &mut cache)
 }
 
-fn record_at_with_cache(
+pub(crate) fn record_at_with_cache(
     snapshot: &Snapshot,
     branch: &str,
     record_id: &str,
