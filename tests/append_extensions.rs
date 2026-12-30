@@ -163,7 +163,10 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     let first = batch(
         &writer,
         "b1",
-        vec![record("r1", json!({"text": "a"})), record("r2", json!({"text": "b"}))],
+        vec![
+            record("r1", json!({"text": "a"})),
+            record("r2", json!({"text": "b"})),
+        ],
     );
     writer.append_extensions(first).unwrap();
     assert_eq!(writer.version().revision, 1);
@@ -176,7 +179,10 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     let mut rebatched = batch(
         &writer,
         "b2",
-        vec![record("r2", json!({"text": "b"})), record("r1", json!({"text": "a"}))],
+        vec![
+            record("r2", json!({"text": "b"})),
+            record("r1", json!({"text": "a"})),
+        ],
     );
     // Different write-time created_at_ns should not trigger a conflict.
     rebatched.records[0].created_at_ns = Some(999_999_999);
@@ -191,7 +197,10 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     let mixed = batch(
         &writer,
         "b3",
-        vec![record("r2", json!({"text": "b"})), record("r3", json!({"text": "c"}))],
+        vec![
+            record("r2", json!({"text": "b"})),
+            record("r3", json!({"text": "c"})),
+        ],
     );
     let mixed_outcome = writer.append_extensions(mixed.clone()).unwrap();
     let mixed_receipt = match mixed_outcome {
@@ -213,7 +222,10 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     let conflict_mixed = batch(
         &writer,
         "b4",
-        vec![record("r2", json!({"text": "TAMPERED"})), record("r4", json!({"text": "d"}))],
+        vec![
+            record("r2", json!({"text": "TAMPERED"})),
+            record("r4", json!({"text": "d"})),
+        ],
     );
     assert!(matches!(
         writer.append_extensions(conflict_mixed),
@@ -261,7 +273,10 @@ fn per_record_idempotency_stays_index_backed_at_10k_records() {
     let elapsed = start.elapsed();
     eprintln!("10k-record per-record replay lookup took {elapsed:?}");
     assert_eq!(writer.version().revision, total_batches as u64);
-    assert!(elapsed.as_secs() < 5, "per-record index lookup too slow: {elapsed:?}");
+    assert!(
+        elapsed.as_secs() < 5,
+        "per-record index lookup too slow: {elapsed:?}"
+    );
 }
 
 #[test]

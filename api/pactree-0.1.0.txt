@@ -162,7 +162,7 @@ pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut 
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
 impl pactree::append_writer::PactAppendWriter
 pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
-pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::extension::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter
@@ -6142,7 +6142,7 @@ pub fn pactree::append_writer::PactAppendWriter::set_automatic_maintenance(&mut 
 pub fn pactree::append_writer::PactAppendWriter::version(&self) -> &pactree::append_writer::PactFileVersion
 impl pactree::append_writer::PactAppendWriter
 pub fn pactree::append_writer::PactAppendWriter::append_extensions(&mut self, pactree::PactAppendExtensionBatch) -> core::result::Result<pactree::append_writer::PactAppendOutcome, pactree::append_writer::PactAppendFailure>
-pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::extension::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::lookup_extension(&self, &str) -> core::result::Result<core::option::Option<pactree::PactExtensionRecord>, pactree::append_writer::PactAppendFailure>
 impl !core::marker::Freeze for pactree::append_writer::PactAppendWriter
 impl core::marker::Send for pactree::append_writer::PactAppendWriter
 impl core::marker::Sync for pactree::append_writer::PactAppendWriter
