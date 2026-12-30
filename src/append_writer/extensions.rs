@@ -40,10 +40,52 @@ fn request_digest(
     Ok(*writer.0.finalize().as_bytes())
 }
 
+fn record_content_digest(record: &PactExtensionRecord) -> PactResult<[u8; 32]> {
+    let mut value = json!({
+        "schema": record.schema,
+        "kind": record.kind,
+        "record_id": record.record_id,
+        "payload": record.payload,
+        "content_refs": record.content_refs,
+        "external_refs": record.external_refs,
+        "index_keys": record.index_keys,
+    });
+    // Compare canonical record content without write-time created_at_ns.
+    value.sort_all_objects();
+    let mut writer = HashWriter(blake3::Hasher::new());
+    serde_json::to_writer(&mut writer, &value)
+        .map_err(|error| PactError::codec(format!("encode extension record: {error}")))?;
+    Ok(*writer.0.finalize().as_bytes())
+}
+
 impl PactAppendWriter {
+    /// Look up a single extension record by ID using the primary record index.
+    pub fn lookup_extension(
+        &self,
+        record_id: &str,
+    ) -> Result<Option<PactExtensionRecord>, PactAppendFailure> {
+        if self.reconciliation_required {
+            return Err(PactAppendFailure::ResourceUnavailable(
+                "the writer must be reopened after an unknown publication outcome".to_string(),
+            ));
+        }
+        match crate::pact_file::extension::record(&self.pinned.snapshot, &self.branch_id, record_id)
+        {
+            Ok(row) => Ok(Some(row.record)),
+            Err(PactError::NotFound(_)) => Ok(None),
+            Err(error) => Err(map_precommit(error)),
+        }
+    }
+
     /// Publish neutral records and a full native receipt in one root transaction.
     /// Exact retry precedes expected-version/checkpoint checks; uncertain publication
     /// blocks both append APIs until reopen. No ContextTree authoring is involved.
+    ///
+    /// Per-record idempotency uses the primary record index: records already present
+    /// with identical canonical content (excluding `created_at_ns`) are skipped; any
+    /// record whose existing content differs rejects the whole batch with
+    /// `IdempotencyConflict`. When every record is already present, no new revision
+    /// is written and `AlreadyCommitted` is returned.
     pub fn append_extensions(
         &mut self,
         batch: PactAppendExtensionBatch,
@@ -96,22 +138,51 @@ impl PactAppendWriter {
                 actual: self.version.clone(),
             });
         }
-        for record in &batch.records {
-            match crate::pact_file::extension::record(
+        let mut cache = crate::pact_file::extension::ExtensionTxCache::default();
+        let mut new_records = Vec::with_capacity(batch.records.len());
+        let mut first_existing_tx: Option<String> = None;
+        for record in batch.records {
+            match crate::pact_file::extension::record_at_with_cache(
                 &self.pinned.snapshot,
                 &self.branch_id,
                 &record.record_id,
+                None,
+                &mut cache,
             ) {
-                Ok(_) => return Err(PactAppendFailure::IdempotencyConflict),
-                Err(PactError::NotFound(_)) => {}
+                Ok(existing) => {
+                    let existing_digest =
+                        record_content_digest(&existing.record).map_err(map_precommit)?;
+                    let incoming_digest = record_content_digest(&record).map_err(map_precommit)?;
+                    if existing_digest != incoming_digest {
+                        return Err(PactAppendFailure::IdempotencyConflict);
+                    }
+                    if first_existing_tx.is_none() {
+                        first_existing_tx = Some(existing.transaction_id);
+                    }
+                }
+                Err(PactError::NotFound(_)) => {
+                    if self
+                        .row_is_recorded(&batch.source, &record.record_id)
+                        .map_err(map_precommit)?
+                    {
+                        return Err(PactAppendFailure::IdempotencyConflict);
+                    }
+                    new_records.push(record);
+                }
                 Err(error) => return Err(map_precommit(error)),
             }
-            if self
-                .row_is_recorded(&batch.source, &record.record_id)
-                .map_err(map_precommit)?
-            {
-                return Err(PactAppendFailure::IdempotencyConflict);
-            }
+        }
+        if new_records.is_empty() {
+            let receipt = PactAppendReceipt {
+                version: self.version.clone(),
+                transaction_id: first_existing_tx.unwrap_or_default(),
+                source: batch.source,
+                batch_id: batch.batch_id,
+                request_digest: digest,
+                checkpoint: batch.previous_checkpoint,
+                row_ids: Vec::new(),
+            };
+            return Ok(PactAppendOutcome::AlreadyCommitted(receipt));
         }
         let revision = self.version.revision.checked_add(1).ok_or_else(|| {
             PactAppendFailure::FormatLimit("branch revision overflow".to_string())
@@ -120,8 +191,7 @@ impl PactAppendWriter {
             PactAppendFailure::FormatLimit("file generation overflow".to_string())
         })?;
         let transaction_id = format!("tx_{}_{}", self.branch_id, revision);
-        let row_ids = batch
-            .records
+        let row_ids = new_records
             .iter()
             .map(|record| record.record_id.clone())
             .collect::<Vec<_>>();
@@ -145,7 +215,7 @@ impl PactAppendWriter {
         receipt
             .index_keys
             .extend(row_ids.iter().map(|id| row_key(&batch.source, id)));
-        let mut records = batch.records;
+        let mut records = new_records;
         records.push(receipt);
         // Stamp monotonic creation time on every extension record automatically
         // AFTER request_digest/idempotency checks so exact retries stay idempotent.

@@ -143,9 +143,125 @@ fn neutral_conflicts_are_atomic_and_digest_covers_order_and_payload() {
     let duplicate = batch(&writer, "b3", vec![record("z", json!(null))]);
     assert!(matches!(
         writer.append_extensions(duplicate),
+        Ok(PactAppendOutcome::AlreadyCommitted(_))
+    ));
+    let conflicting = batch(&writer, "b4", vec![record("z", json!(true))]);
+    assert!(matches!(
+        writer.append_extensions(conflicting),
         Err(PactAppendFailure::IdempotencyConflict)
     ));
     assert_eq!(writer.version().revision, 1);
+}
+
+#[test]
+fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("idempotent.pact");
+    let mut writer = PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).unwrap();
+    writer.set_automatic_maintenance(false);
+
+    let first = batch(
+        &writer,
+        "b1",
+        vec![record("r1", json!({"text": "a"})), record("r2", json!({"text": "b"}))],
+    );
+    writer.append_extensions(first).unwrap();
+    assert_eq!(writer.version().revision, 1);
+    assert!(writer.lookup_extension("r1").unwrap().is_some());
+    assert!(writer.lookup_extension("missing").unwrap().is_none());
+
+    let bytes_after_b1 = std::fs::read(&path).unwrap();
+
+    // Same records in a different batch id and different order: no new revision, identical bytes.
+    let mut rebatched = batch(
+        &writer,
+        "b2",
+        vec![record("r2", json!({"text": "b"})), record("r1", json!({"text": "a"}))],
+    );
+    // Different write-time created_at_ns should not trigger a conflict.
+    rebatched.records[0].created_at_ns = Some(999_999_999);
+    assert!(matches!(
+        writer.append_extensions(rebatched),
+        Ok(PactAppendOutcome::AlreadyCommitted(_))
+    ));
+    assert_eq!(writer.version().revision, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_after_b1);
+
+    // Mixed batch: r2 already exists identically, r3 is new -> writes only r3 in one revision.
+    let mixed = batch(
+        &writer,
+        "b3",
+        vec![record("r2", json!({"text": "b"})), record("r3", json!({"text": "c"}))],
+    );
+    let mixed_outcome = writer.append_extensions(mixed.clone()).unwrap();
+    let mixed_receipt = match mixed_outcome {
+        PactAppendOutcome::Committed(r) => r,
+        other => panic!("expected Committed, got {other:?}"),
+    };
+    assert_eq!(mixed_receipt.row_ids, vec!["r3".to_string()]);
+    assert_eq!(writer.version().revision, 2);
+    assert!(writer.lookup_extension("r3").unwrap().is_some());
+
+    // Exact retry of mixed batch hits receipt directly.
+    assert_eq!(
+        writer.append_extensions(mixed).unwrap(),
+        PactAppendOutcome::AlreadyCommitted(mixed_receipt)
+    );
+    assert_eq!(writer.version().revision, 2);
+
+    // Conflicting mixed batch (r2 changed + new r4): rejected atomically, r4 not written.
+    let conflict_mixed = batch(
+        &writer,
+        "b4",
+        vec![record("r2", json!({"text": "TAMPERED"})), record("r4", json!({"text": "d"}))],
+    );
+    assert!(matches!(
+        writer.append_extensions(conflict_mixed),
+        Err(PactAppendFailure::IdempotencyConflict)
+    ));
+    assert_eq!(writer.version().revision, 2);
+    assert!(writer.lookup_extension("r4").unwrap().is_none());
+    assert_eq!(
+        writer.lookup_extension("r2").unwrap().unwrap().payload,
+        json!({"text": "b"})
+    );
+}
+
+#[test]
+fn per_record_idempotency_stays_index_backed_at_10k_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("scale10k.pact");
+    let mut writer = PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).unwrap();
+    writer.set_automatic_maintenance(false);
+
+    let batch_size = 500_usize;
+    let total_batches = 20_usize; // 10,000 records
+    for b in 0..total_batches {
+        let mut recs = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            let id = format!("rec_{b:02}_{i:03}");
+            recs.push(record(&id, json!({"seq": b * batch_size + i})));
+        }
+        let req = batch(&writer, &format!("seed_{b:02}"), recs);
+        writer.append_extensions(req).unwrap();
+    }
+    assert_eq!(writer.version().revision, total_batches as u64);
+
+    let sample_existing = vec![
+        record("rec_00_000", json!({"seq": 0})),
+        record("rec_09_250", json!({"seq": 9 * batch_size + 250})),
+        record("rec_19_499", json!({"seq": 19 * batch_size + 499})),
+    ];
+    let start = std::time::Instant::now();
+    let replay = batch(&writer, "replay_diff_batch", sample_existing);
+    assert!(matches!(
+        writer.append_extensions(replay),
+        Ok(PactAppendOutcome::AlreadyCommitted(_))
+    ));
+    let elapsed = start.elapsed();
+    eprintln!("10k-record per-record replay lookup took {elapsed:?}");
+    assert_eq!(writer.version().revision, total_batches as u64);
+    assert!(elapsed.as_secs() < 5, "per-record index lookup too slow: {elapsed:?}");
 }
 
 #[test]
