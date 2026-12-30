@@ -14,6 +14,7 @@ use crate::pact_file::codec::{
 };
 use crate::pact_file::layout::HEADER_BYTES;
 use crate::pact_file::scratch::{ScratchPages, SpoolSpan};
+use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 mod tests;
@@ -244,7 +245,11 @@ struct DiskVisited {
 }
 
 impl DiskVisited {
-    fn new(mapping: &[u8], options: &PactMemoryOptions) -> PactResult<Self> {
+    fn new(
+        mapping: &[u8],
+        options: &PactMemoryOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> PactResult<Self> {
         let mut state = Self {
             scratch: ScratchPages::create(
                 None,
@@ -260,6 +265,7 @@ impl DiskVisited {
         // membership on disk; read_page alone cannot distinguish a nested record from a start.
         let mut position = HEADER_BYTES;
         while position < mapping.len() {
+            super::check_cancel(cancel)?;
             let offset = position as u64;
             let record = read_record(mapping, &mut position)?;
             if record.kind == RecordKind::IndexPage {
@@ -367,13 +373,15 @@ impl Visited {
     }
 }
 
-pub(super) fn count_reachable_pages(
+pub(super) fn count_reachable_pages_cancelable(
     reader: &impl PageReader,
     mapping: &[u8],
     roots: impl IntoIterator<Item = PactResult<u64>>,
     mut catalog: BatchCatalog,
     options: &PactMemoryOptions,
+    cancel: Option<&AtomicBool>,
 ) -> PactResult<ReachabilityReport> {
+    super::check_cancel(cancel)?;
     catalog.budget = catalog.budget.min(options.scratch_cache_bytes);
     let mut report = ReachabilityReport {
         workspace_peak_bytes: catalog.peak_bytes,
@@ -382,16 +390,18 @@ pub(super) fn count_reachable_pages(
     // into_dense consumes and drops ALL rejected allocations before scratch is created.
     let mut visited = match catalog.into_dense() {
         Some(state) => Visited::Dense(state),
-        None => Visited::Disk(DiskVisited::new(mapping, options)?),
+        None => Visited::Disk(DiskVisited::new(mapping, options, cancel)?),
     };
     visited.measure(&mut report);
     for root in roots {
+        super::check_cancel(cancel)?;
         if visited.enqueue(root?)? {
             report.enqueued_pages += 1;
         }
         visited.measure(&mut report);
     }
     while let Some(address) = visited.pop()? {
+        super::check_cancel(cancel)?;
         // Deduplication never replaces page/checksum/reference validation.
         let page = reader.read_page(address)?;
         for reference in page_references(&page)? {
@@ -408,14 +418,19 @@ pub(super) fn count_reachable_pages(
 
 /// Stream retained baseline roots instead of building a second, unbudgeted worklist. All
 /// roots share one visited set with the current root, including duplicate historical roots.
-pub(super) fn live_roots(
-    mapping: &[u8],
+pub(super) fn live_roots_cancelable<'a>(
+    mapping: &'a [u8],
     current: u64,
-) -> impl Iterator<Item = PactResult<u64>> + '_ {
+    cancel: Option<&'a AtomicBool>,
+) -> impl Iterator<Item = PactResult<u64>> + 'a {
     let mut position = HEADER_BYTES;
     let mut baseline = false;
     std::iter::once(Ok(current)).chain(std::iter::from_fn(move || {
         while position < mapping.len() {
+            if let Err(error) = super::check_cancel(cancel) {
+                position = mapping.len();
+                return Some(Err(error));
+            }
             let record = match read_record(mapping, &mut position) {
                 Ok(record) => record,
                 Err(error) => {

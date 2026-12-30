@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::super::{BatchCatalog, count_reachable_pages, transaction_record_is_baseline};
+use super::super::reachability::count_reachable_pages_cancelable;
+use super::super::{BatchCatalog, transaction_record_is_baseline};
 use crate::error::{PactError, PactResult};
 use crate::pact_file::backend::{IoCounterSet, reset_storage_counters, storage_counters};
 use crate::pact_file::btree::{PageReader, page_references};
@@ -258,12 +259,13 @@ fn execution_probe() {
 
     let production = snapshot(&path, &options);
     let resources = timed("count_reachable_pages_budgeted_visited", || {
-        count_reachable_pages(
+        count_reachable_pages_cancelable(
             &production,
             production.mapping(),
             live_roots.iter().copied().map(Ok),
             catalog,
             &options,
+            None,
         )
     });
     eprintln!("execution_probe reachability_resources={resources:?}");
@@ -279,10 +281,11 @@ fn execution_probe() {
     // timing was collected, so this stage is not a like-for-like historical speed ratio.
     let full_snapshot = snapshot(&path, &options);
     let full = timed("assess_full_budgeted_visited", || {
-        super::super::assess(
+        super::super::assess_cancelable(
             &full_snapshot,
             &options,
             &super::super::MaintenancePolicy::default(),
+            None,
         )
     });
     assert_eq!(full.index_pages, index_pages);

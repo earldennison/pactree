@@ -1,6 +1,7 @@
 pub mod pactree
 pub mod pactree::append_writer
 pub enum pactree::append_writer::PactAppendFailure
+pub pactree::append_writer::PactAppendFailure::Cancelled
 pub pactree::append_writer::PactAppendFailure::Conflict
 pub pactree::append_writer::PactAppendFailure::Conflict::actual: pactree::append_writer::PactFileVersion
 pub pactree::append_writer::PactAppendFailure::Corrupt(alloc::string::String)
@@ -152,6 +153,7 @@ pub fn pactree::append_writer::PactAppendWriter::last_maintenance(&self) -> core
 pub fn pactree::append_writer::PactAppendWriter::latest_receipt(&self, &str) -> core::result::Result<core::option::Option<pactree::append_writer::PactAppendReceipt>, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::lookup(&self, &str, &str) -> core::result::Result<core::option::Option<pactree::append_writer::PactAppendReceipt>, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::maintain(&mut self) -> core::result::Result<pactree::append_writer::PactMaintenanceReport, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::maintain_cancelable(&mut self, &core::sync::atomic::AtomicBool) -> core::result::Result<pactree::append_writer::PactMaintenanceReport, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::maintenance_debt(&self) -> core::option::Option<&str>
 pub fn pactree::append_writer::PactAppendWriter::open(impl core::convert::AsRef<std::path::Path>, &str, pactree::memory::PactMemoryOptions) -> core::result::Result<Self, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::open_with_deterministic_authoring(impl core::convert::AsRef<std::path::Path>, &str, pactree::memory::PactMemoryOptions, pactree::context_tree::DeterministicAuthoringOptions) -> core::result::Result<Self, pactree::append_writer::PactAppendFailure>
@@ -1860,6 +1862,7 @@ impl core::panic::unwind_safe::UnwindSafe for pactree::data_structures::OffsetSh
 pub mod pactree::error
 #[non_exhaustive] pub enum pactree::error::PactError
 pub pactree::error::PactError::Array(pactree::data_structures::PactArrayError)
+pub pactree::error::PactError::Cancelled(alloc::string::String)
 pub pactree::error::PactError::Codec(alloc::string::String)
 pub pactree::error::PactError::CorruptFile(alloc::string::String)
 pub pactree::error::PactError::Internal(alloc::string::String)
@@ -1878,6 +1881,7 @@ pub pactree::error::PactError::UnresolvedParent(alloc::string::String)
 pub pactree::error::PactError::Unsupported(alloc::string::String)
 pub pactree::error::PactError::View(pactree::view::ViewError)
 impl pactree::error::PactError
+pub fn pactree::error::PactError::cancelled(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::codec(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::corrupt(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::internal(impl core::convert::Into<alloc::string::String>) -> Self
@@ -1917,6 +1921,7 @@ impl core::marker::UnsafeUnpin for pactree::error::PactError
 impl !core::panic::unwind_safe::RefUnwindSafe for pactree::error::PactError
 impl !core::panic::unwind_safe::UnwindSafe for pactree::error::PactError
 #[non_exhaustive] pub enum pactree::error::PactErrorKind
+pub pactree::error::PactErrorKind::Cancelled
 pub pactree::error::PactErrorKind::Codec
 pub pactree::error::PactErrorKind::Component
 pub pactree::error::PactErrorKind::CorruptFile
@@ -4929,6 +4934,7 @@ impl core::marker::UnsafeUnpin for pactree::MutationValidationError
 impl core::panic::unwind_safe::RefUnwindSafe for pactree::MutationValidationError
 impl core::panic::unwind_safe::UnwindSafe for pactree::MutationValidationError
 pub enum pactree::PactAppendFailure
+pub pactree::PactAppendFailure::Cancelled
 pub pactree::PactAppendFailure::Conflict
 pub pactree::PactAppendFailure::Conflict::actual: pactree::append_writer::PactFileVersion
 pub pactree::PactAppendFailure::Corrupt(alloc::string::String)
@@ -4978,6 +4984,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for pactree::append_writer::PactApp
 impl core::panic::unwind_safe::UnwindSafe for pactree::append_writer::PactAppendOutcome
 #[non_exhaustive] pub enum pactree::PactError
 pub pactree::PactError::Array(pactree::data_structures::PactArrayError)
+pub pactree::PactError::Cancelled(alloc::string::String)
 pub pactree::PactError::Codec(alloc::string::String)
 pub pactree::PactError::CorruptFile(alloc::string::String)
 pub pactree::PactError::Internal(alloc::string::String)
@@ -4996,6 +5003,7 @@ pub pactree::PactError::UnresolvedParent(alloc::string::String)
 pub pactree::PactError::Unsupported(alloc::string::String)
 pub pactree::PactError::View(pactree::view::ViewError)
 impl pactree::error::PactError
+pub fn pactree::error::PactError::cancelled(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::codec(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::corrupt(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn pactree::error::PactError::internal(impl core::convert::Into<alloc::string::String>) -> Self
@@ -5035,6 +5043,7 @@ impl core::marker::UnsafeUnpin for pactree::error::PactError
 impl !core::panic::unwind_safe::RefUnwindSafe for pactree::error::PactError
 impl !core::panic::unwind_safe::UnwindSafe for pactree::error::PactError
 #[non_exhaustive] pub enum pactree::PactErrorKind
+pub pactree::PactErrorKind::Cancelled
 pub pactree::PactErrorKind::Codec
 pub pactree::PactErrorKind::Component
 pub pactree::PactErrorKind::CorruptFile
@@ -6131,6 +6140,7 @@ pub fn pactree::append_writer::PactAppendWriter::last_maintenance(&self) -> core
 pub fn pactree::append_writer::PactAppendWriter::latest_receipt(&self, &str) -> core::result::Result<core::option::Option<pactree::append_writer::PactAppendReceipt>, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::lookup(&self, &str, &str) -> core::result::Result<core::option::Option<pactree::append_writer::PactAppendReceipt>, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::maintain(&mut self) -> core::result::Result<pactree::append_writer::PactMaintenanceReport, pactree::append_writer::PactAppendFailure>
+pub fn pactree::append_writer::PactAppendWriter::maintain_cancelable(&mut self, &core::sync::atomic::AtomicBool) -> core::result::Result<pactree::append_writer::PactMaintenanceReport, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::maintenance_debt(&self) -> core::option::Option<&str>
 pub fn pactree::append_writer::PactAppendWriter::open(impl core::convert::AsRef<std::path::Path>, &str, pactree::memory::PactMemoryOptions) -> core::result::Result<Self, pactree::append_writer::PactAppendFailure>
 pub fn pactree::append_writer::PactAppendWriter::open_with_deterministic_authoring(impl core::convert::AsRef<std::path::Path>, &str, pactree::memory::PactMemoryOptions, pactree::context_tree::DeterministicAuthoringOptions) -> core::result::Result<Self, pactree::append_writer::PactAppendFailure>
