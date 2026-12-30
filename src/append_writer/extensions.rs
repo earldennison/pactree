@@ -8,7 +8,8 @@ mod tests;
 pub const PACT_APPEND_EXTENSIONS_CAPABILITY: &str = "pact.append.extensions.v1";
 pub const PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA: &str = "pactree.append.extensions.request.v1";
 
-/// An extension-only batch. `row_ids` in its receipt are the ordered record IDs.
+/// An extension-only batch. `row_ids` in a committed receipt are the ordered
+/// newly written record IDs (already-present matching records are skipped).
 /// It deliberately has no message/component/context-operation input.
 #[derive(Clone, Debug)]
 pub struct PactAppendExtensionBatch {
