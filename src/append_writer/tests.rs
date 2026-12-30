@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::{
-    PactAppendBatch, PactAppendFailure, PactAppendMessage, PactAppendOptions, PactAppendOutcome,
-    PactAppendWriter, PactFileVersion,
+    PactAppendBatch, PactAppendExtensionOutcome, PactAppendFailure, PactAppendMessage,
+    PactAppendOptions, PactAppendOutcome, PactAppendWriter, PactFileVersion,
 };
 use crate::pact_file::log::FaultPoint;
 use crate::trace::BoundaryKind;
