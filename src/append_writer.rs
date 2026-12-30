@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
@@ -16,8 +17,8 @@ use crate::pact_file::backend::IoCounterSet;
 use crate::pact_file::index::{IndexKey, MessageOrderRepairPlan};
 use crate::pact_file::log::FaultPoint;
 use crate::pact_file::stream_maintenance::{
-    MaintenancePolicy, RepackStage, assess, plan_message_order_repair, remove_stale_candidates,
-    repack,
+    MaintenancePolicy, RepackStage, assess_cancelable, plan_message_order_repair,
+    remove_stale_candidates, repack_cancelable,
 };
 use crate::resolver::message_authoring::{
     AuthoringIdentity, DeterministicIdentity, NativeIdentity,
@@ -135,6 +136,7 @@ pub enum PactAppendFailure {
         batch_id: String,
         cause: std::io::Error,
     },
+    Cancelled,
 }
 
 impl PactAppendFailure {
@@ -149,6 +151,7 @@ impl PactAppendFailure {
             Self::ResourceUnavailable(_) => "resource_unavailable",
             Self::RejectedIo(_) => "rejected_io",
             Self::OutcomeUnknown { .. } => "outcome_unknown",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -180,6 +183,7 @@ impl fmt::Display for PactAppendFailure {
                 f,
                 "publication outcome unknown for source {source} batch {batch_id}: {cause}"
             ),
+            Self::Cancelled => write!(f, "maintenance cancelled before publication"),
         }
     }
 }
@@ -658,11 +662,35 @@ impl PactAppendWriter {
     }
 
     pub fn maintain(&mut self) -> Result<PactMaintenanceReport, PactAppendFailure> {
-        self.maintain_with_observer(&mut |_| Ok(()))
+        self.maintain_with_cancel_and_observer(None, &mut |_| Ok(()))
+    }
+
+    pub fn maintain_cancelable(
+        &mut self,
+        cancel: &AtomicBool,
+    ) -> Result<PactMaintenanceReport, PactAppendFailure> {
+        self.maintain_with_cancel_and_observer(Some(cancel), &mut |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maintain_cancelable_with_observer(
+        &mut self,
+        cancel: &AtomicBool,
+        observer: &mut dyn FnMut(RepackStage) -> PactResult<()>,
+    ) -> Result<PactMaintenanceReport, PactAppendFailure> {
+        self.maintain_with_cancel_and_observer(Some(cancel), observer)
     }
 
     fn maintain_with_observer(
         &mut self,
+        observer: &mut dyn FnMut(RepackStage) -> PactResult<()>,
+    ) -> Result<PactMaintenanceReport, PactAppendFailure> {
+        self.maintain_with_cancel_and_observer(None, observer)
+    }
+
+    fn maintain_with_cancel_and_observer(
+        &mut self,
+        cancel: Option<&AtomicBool>,
         observer: &mut dyn FnMut(RepackStage) -> PactResult<()>,
     ) -> Result<PactMaintenanceReport, PactAppendFailure> {
         if self.reconciliation_required {
@@ -670,10 +698,11 @@ impl PactAppendWriter {
                 "the writer must be reopened after an unknown publication outcome".to_string(),
             ));
         }
-        let assessment = assess(
+        let assessment = assess_cancelable(
             &self.pinned.snapshot,
             &self.options,
             &self.maintenance_policy,
+            cancel,
         )
         .map_err(map_precommit)?;
         let mut report = PactMaintenanceReport {
@@ -691,10 +720,18 @@ impl PactAppendWriter {
                 .collect(),
         };
         if assessment.needed {
-            let repacked = repack(&self.path, &self.pinned.snapshot, &self.options, observer)
-                .map_err(map_precommit)?;
+            let repacked = repack_cancelable(
+                &self.path,
+                &self.pinned.snapshot,
+                &self.options,
+                cancel,
+                observer,
+            )
+            .map_err(map_precommit)?;
             report.file_bytes_after = repacked.bytes_after;
             report.repacked = true;
+            // Atomic replacement already occurred; finish reconciliation/repin even if cancel
+            // flipped after rename started.
             self.repin()?;
         }
         self.maintenance_debt = None;
@@ -1203,6 +1240,7 @@ fn map_precommit(error: PactError) -> PactAppendFailure {
             PactError::Io(error) => PactAppendFailure::RejectedIo(error),
             other => PactAppendFailure::RejectedIo(std::io::Error::other(other.to_string())),
         },
+        PactErrorKind::Cancelled => PactAppendFailure::Cancelled,
         _ => PactAppendFailure::Corrupt(message),
     }
 }

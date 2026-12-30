@@ -1837,6 +1837,13 @@ pub(crate) fn decode_any_record_generation_at(file: &[u8], address: u64) -> Pact
 pub(crate) fn measure_record_layout(
     file: &[u8],
 ) -> PactResult<super::layout_metrics::PhysicalLayoutMetrics> {
+    measure_record_layout_cancelable(file, None)
+}
+
+pub(crate) fn measure_record_layout_cancelable(
+    file: &[u8],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> PactResult<super::layout_metrics::PhysicalLayoutMetrics> {
     let selected = super::root_slot::select_root_slot(file)?;
     let committed_len = usize::try_from(selected.slot.file_length_watermark)
         .map_err(|_| PactError::corrupt("Pact committed length exceeds platform limits"))?;
@@ -1854,6 +1861,9 @@ pub(crate) fn measure_record_layout(
     let committed = &file[..committed_len];
     let mut position = super::layout::HEADER_BYTES;
     while position < committed.len() {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(PactError::cancelled("Pact maintenance cancelled"));
+        }
         let record_start = position;
         let record = read_record(committed, &mut position)?;
         let record_bytes = u64::try_from(position - record_start)

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::btree::{CowBTree, PAGE_BYTES, PageReader, page_references};
 use super::codec::{
@@ -26,7 +27,16 @@ mod tests;
 
 mod reachability;
 
-use reachability::{BatchCatalog, count_reachable_pages, live_roots};
+use reachability::{BatchCatalog, count_reachable_pages_cancelable, live_roots_cancelable};
+
+#[inline]
+pub(super) fn check_cancel(cancel: Option<&AtomicBool>) -> PactResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err(PactError::cancelled("Pact maintenance cancelled"))
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MaintenancePolicy {
@@ -62,13 +72,15 @@ pub(crate) struct MaintenanceAssessment {
 
 const SCAN_PAGE_ENTRIES: usize = 256;
 
-pub(crate) fn assess(
+pub(crate) fn assess_cancelable(
     snapshot: &Snapshot,
     options: &PactMemoryOptions,
     policy: &MaintenancePolicy,
+    cancel: Option<&AtomicBool>,
 ) -> PactResult<MaintenanceAssessment> {
+    check_cancel(cancel)?;
     let mapping = snapshot.mapping();
-    let metrics = super::codec::measure_record_layout(mapping)?;
+    let metrics = super::codec::measure_record_layout_cancelable(mapping, cancel)?;
     let committed = usize::try_from(snapshot.committed_len())
         .map_err(|_| PactError::corrupt("Pact committed length exceeds platform limits"))?;
     let mut index_pages = 0_u64;
@@ -76,6 +88,7 @@ pub(crate) fn assess(
     let mut hot_segments = std::collections::BTreeSet::new();
     let mut position = HEADER_BYTES;
     while position < committed {
+        check_cancel(cancel)?;
         let offset = position as u64;
         let record = read_record(&mapping[..committed], &mut position)?;
         if record.kind == RecordKind::IndexPage {
@@ -87,12 +100,13 @@ pub(crate) fn assess(
             hot_segments.insert(record.generation);
         }
     }
-    let reachable_index_pages = count_reachable_pages(
+    let reachable_index_pages = count_reachable_pages_cancelable(
         snapshot,
         &mapping[..committed],
-        live_roots(&mapping[..committed], snapshot.index_root()),
+        live_roots_cancelable(&mapping[..committed], snapshot.index_root(), cancel),
         catalog,
         options,
+        cancel,
     )?
     .pages;
     let dead_pages = index_pages.saturating_sub(reachable_index_pages);
@@ -195,17 +209,51 @@ pub(crate) fn remove_stale_candidates(canonical: &Path) -> PactResult<u64> {
     Ok(removed)
 }
 
+const REPACK_SYNC_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const REPACK_PACE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+#[cfg(target_os = "linux")]
+fn start_async_writeback(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    const SYNC_FILE_RANGE_WRITE: u32 = 2;
+    unsafe extern "C" {
+        fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
+    }
+    if len == 0 {
+        return;
+    }
+    let off = i64::try_from(offset).unwrap_or(0);
+    let nbytes = i64::try_from(len).unwrap_or(0);
+    if nbytes > 0 {
+        unsafe {
+            let _ = sync_file_range(file.as_raw_fd(), off, nbytes, SYNC_FILE_RANGE_WRITE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_async_writeback(_file: &File, _offset: u64, _len: u64) {}
+
 struct RegionWriter<'a> {
     inner: &'a mut File,
     hasher: blake3::Hasher,
     position: u64,
+    unsynced_bytes: &'a mut u64,
 }
 
 impl Write for RegionWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buf)?;
         self.hasher.update(&buf[..written]);
+        let start = self.position;
         self.position += written as u64;
+        *self.unsynced_bytes = self.unsynced_bytes.saturating_add(written as u64);
+        if *self.unsynced_bytes >= REPACK_SYNC_CHUNK_BYTES {
+            let flush_start = start.saturating_sub(*self.unsynced_bytes - written as u64);
+            start_async_writeback(self.inner, flush_start, *self.unsynced_bytes);
+            *self.unsynced_bytes = 0;
+            std::thread::sleep(REPACK_PACE_PAUSE);
+        }
         Ok(written)
     }
 
@@ -413,6 +461,7 @@ fn walk_region(
     new_start: u64,
     map: &mut AddressMap,
     mut out: Option<&mut RegionWriter<'_>>,
+    cancel: Option<&AtomicBool>,
 ) -> PactResult<RegionWalk> {
     let mut position = usize::try_from(region_start)
         .map_err(|_| PactError::corrupt("Pact transaction address exceeds platform limits"))?;
@@ -424,6 +473,7 @@ fn walk_region(
     };
     let mut cursor = new_start;
     loop {
+        check_cancel(cancel)?;
         let record_start = position;
         let record = read_record(mapping, &mut position)?;
         if record.generation != generation {
@@ -498,15 +548,21 @@ fn rebuild_index_to_spool(
     generation: u64,
     map: &AddressMap,
     options: &PactMemoryOptions,
+    cancel: Option<&AtomicBool>,
 ) -> PactResult<(super::scratch::ScratchFile, u64, u64, u64, u64)> {
+    check_cancel(cancel)?;
     let old_index = CowBTree::from_root(Some(old_root));
     let mut walker = ScratchRange::new(&old_index, &[], &[0xff], SCAN_PAGE_ENTRIES);
     let mut index_entries = 0_u64;
     let mut pending: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut failure: Option<PactError> = None;
+    let mut failed = false;
     let entries = std::iter::from_fn(|| {
-        if failure.is_some() {
+        if failed {
             return None;
+        }
+        if let Err(error) = check_cancel(cancel) {
+            failed = true;
+            return Some(Err(error));
         }
         if pending.is_empty() {
             match walker.next_page(snapshot) {
@@ -515,8 +571,8 @@ fn rebuild_index_to_spool(
                     pending.reverse();
                 }
                 Err(error) => {
-                    failure = Some(error);
-                    return None;
+                    failed = true;
+                    return Some(Err(error));
                 }
             }
         }
@@ -531,15 +587,14 @@ fn rebuild_index_to_spool(
         options.in_flight_bytes,
         options.io_chunk_bytes,
     )?;
-    if let Some(error) = failure {
-        return Err(error);
-    }
+    check_cancel(cancel)?;
     let pages = staged.staged_page_count() as u64;
     let mut spool = super::scratch::ScratchFile::create(None, options.io_chunk_bytes)?;
     let (bytes, root) = {
         let mut sink = SpoolSink { spool: &mut spool };
-        staged.finish_into(&mut sink)?
+        staged.finish_into_cancelable(&mut sink, cancel)?
     };
+    check_cancel(cancel)?;
     Ok((spool, bytes, root, index_entries, pages))
 }
 
@@ -548,10 +603,12 @@ fn copy_spool(
     bytes: u64,
     region: &mut RegionWriter<'_>,
     io_chunk_bytes: usize,
+    cancel: Option<&AtomicBool>,
 ) -> PactResult<()> {
     let mut copied = 0_u64;
     let chunk_bytes = io_chunk_bytes.max(4096) as u64;
     while copied < bytes {
+        check_cancel(cancel)?;
         let take = (bytes - copied).min(chunk_bytes);
         let chunk = spool.read_span(super::scratch::SpoolSpan {
             offset: copied,
@@ -563,10 +620,14 @@ fn copy_spool(
     Ok(())
 }
 
-fn transaction_addresses(snapshot: &Snapshot) -> PactResult<Vec<(u64, u64)>> {
+fn transaction_addresses(
+    snapshot: &Snapshot,
+    cancel: Option<&AtomicBool>,
+) -> PactResult<Vec<(u64, u64)>> {
     let mut out = Vec::new();
     let mut next_generation = 1_u64;
     loop {
+        check_cancel(cancel)?;
         let entries = snapshot.index_range(
             &IndexKey::Generation {
                 generation: next_generation,
@@ -625,14 +686,15 @@ fn remap_index_value(key: &[u8], value: Vec<u8>, map: &AddressMap) -> PactResult
     })
 }
 
-pub(crate) fn repack(
+pub(crate) fn repack_cancelable(
     canonical: &Path,
     snapshot: &Snapshot,
     options: &PactMemoryOptions,
+    cancel: Option<&AtomicBool>,
     observer: &mut dyn FnMut(RepackStage) -> PactResult<()>,
 ) -> PactResult<RepackReport> {
     let candidate = candidate_path(canonical);
-    let result = repack_into(canonical, &candidate, snapshot, options, observer);
+    let result = repack_into(canonical, &candidate, snapshot, options, cancel, observer);
     if result.is_err() {
         let _ = std::fs::remove_file(&candidate);
     }
@@ -644,9 +706,11 @@ fn repack_into(
     candidate: &Path,
     snapshot: &Snapshot,
     options: &PactMemoryOptions,
+    cancel: Option<&AtomicBool>,
     observer: &mut dyn FnMut(RepackStage) -> PactResult<()>,
 ) -> PactResult<RepackReport> {
     options.validate()?;
+    check_cancel(cancel)?;
     let mapping = snapshot.mapping();
     let committed = usize::try_from(snapshot.committed_len())
         .map_err(|_| PactError::corrupt("Pact committed length exceeds platform limits"))?;
@@ -661,7 +725,7 @@ fn repack_into(
     }
     let generation = snapshot.generation();
 
-    let transactions_in_order = transaction_addresses(snapshot)?;
+    let transactions_in_order = transaction_addresses(snapshot, cancel)?;
     let &(last_generation, _) = transactions_in_order
         .last()
         .ok_or_else(|| PactError::corrupt("Pact repack found no committed transaction"))?;
@@ -683,6 +747,7 @@ fn repack_into(
     let mut index_entries = 0_u64;
     let mut index_pages = 0_u64;
     for &(record_generation, old_address) in &transactions_in_order {
+        check_cancel(cancel)?;
         let walk = walk_region(
             mapping,
             old_address,
@@ -690,6 +755,7 @@ fn repack_into(
             cursor,
             &mut map,
             None,
+            cancel,
         )?;
         records_copied += walk.records;
         let new_start = cursor;
@@ -709,6 +775,7 @@ fn repack_into(
                     record_generation,
                     &map,
                     options,
+                    cancel,
                 )?;
                 index_entries += entries;
                 index_pages += pages;
@@ -738,9 +805,12 @@ fn repack_into(
         generation,
         &map,
         options,
+        cancel,
     )?;
     index_entries += entries;
     index_pages += pages;
+
+    check_cancel(cancel)?;
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -750,12 +820,15 @@ fn repack_into(
     file.write_all(&super::root_slot::encode_empty_header(identity))?;
     let mut final_slot = None;
     let mut committed_len = 0;
+    let mut unsynced_bytes = 0_u64;
     for plan in &planned {
+        check_cancel(cancel)?;
         file.seek(SeekFrom::Start(plan.new_start))?;
         let mut region = RegionWriter {
             inner: &mut file,
             hasher: blake3::Hasher::new(),
             position: plan.new_start,
+            unsynced_bytes: &mut unsynced_bytes,
         };
         walk_region(
             mapping,
@@ -764,6 +837,7 @@ fn repack_into(
             plan.new_start,
             &mut map,
             Some(&mut region),
+            cancel,
         )?;
         if plan.generation == generation {
             if region.position != index_start_address {
@@ -774,13 +848,14 @@ fn repack_into(
                 index_bytes,
                 &mut region,
                 options.io_chunk_bytes,
+                cancel,
             )?;
             let (len, slot) =
                 write_terminators(&mut region, generation, plan.new_start, index_root_address)?;
             committed_len = len;
             final_slot = Some(slot);
         } else if let Some((spool, bytes, root)) = &plan.baseline_index {
-            copy_spool(spool, *bytes, &mut region, options.io_chunk_bytes)?;
+            copy_spool(spool, *bytes, &mut region, options.io_chunk_bytes, cancel)?;
             write_terminators(&mut region, plan.generation, plan.new_start, *root)?;
         } else {
             write_terminators(
@@ -794,10 +869,21 @@ fn repack_into(
     let slot =
         final_slot.ok_or_else(|| PactError::internal("Pact repack wrote no final region"))?;
     observer(RepackStage::RecordsCopied)?;
+    check_cancel(cancel)?;
+    if unsynced_bytes > 0 {
+        start_async_writeback(
+            &file,
+            committed_len.saturating_sub(unsynced_bytes),
+            unsynced_bytes,
+        );
+    }
     file.sync_data()?;
+    check_cancel(cancel)?;
     write_slot(&mut file, 0, &slot)?;
     file.sync_all()?;
+    check_cancel(cancel)?;
     observer(RepackStage::CandidateComplete)?;
+    check_cancel(cancel)?;
 
     let check = Snapshot::open_with_memory_options(
         candidate,
@@ -813,6 +899,7 @@ fn repack_into(
         ));
     }
     drop(check);
+    check_cancel(cancel)?;
 
     let current = std::fs::metadata(canonical)?;
     if crate::file_identity::path_id(canonical)? != source_id
@@ -834,6 +921,7 @@ fn repack_into(
     }
     drop(source);
     observer(RepackStage::BeforeReplace)?;
+    check_cancel(cancel)?;
     crate::atomic_output::replace_file(candidate, canonical)?;
     if let Some(parent) = canonical.parent()
         && let Ok(directory) = File::open(parent)

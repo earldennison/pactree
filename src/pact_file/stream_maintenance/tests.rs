@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::{MaintenancePolicy, RepackStage, assess, remove_stale_candidates, repack};
+use super::{
+    MaintenancePolicy, RepackStage, assess_cancelable, remove_stale_candidates, repack_cancelable,
+};
 use crate::pact_file::backend::IoCounterSet;
 use crate::pact_file::snapshot::Snapshot;
 use crate::pact_file::transaction_stream::TransactionStream;
@@ -246,10 +248,11 @@ fn assessment_reports_growth_without_hydration() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = recorded_fixture(temp.path(), 20);
     let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
-    let assessment = assess(
+    let assessment = assess_cancelable(
         &snapshot,
         &PactMemoryOptions::default(),
         &MaintenancePolicy::default(),
+        None,
     )
     .expect("assess");
     assert!(assessment.generation >= 20, "{assessment:?}");
@@ -272,10 +275,11 @@ fn repack_preserves_every_observation_and_shrinks_the_file() {
 
     let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
     let mut stages = Vec::new();
-    let report = repack(
+    let report = repack_cancelable(
         &path,
         &snapshot,
         &PactMemoryOptions::default(),
+        None,
         &mut |stage| {
             stages.push(stage);
             Ok(())
@@ -302,10 +306,11 @@ fn repack_preserves_every_observation_and_shrinks_the_file() {
         std::fs::metadata(&path).expect("len").len(),
         report.bytes_after
     );
-    let reassessed = assess(
+    let reassessed = assess_cancelable(
         &Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot"),
         &PactMemoryOptions::default(),
         &MaintenancePolicy::default(),
+        None,
     )
     .expect("assess");
     assert_eq!(reassessed.dead_page_permille, 0);
@@ -365,13 +370,19 @@ fn interrupted_replacements_leave_the_source_intact_and_are_cleaned_up() {
         RepackStage::BeforeReplace,
     ] {
         let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
-        let error = repack(&path, &snapshot, &PactMemoryOptions::default(), &mut |at| {
-            if at == stage {
-                Err(crate::PactError::Io(std::io::Error::from_raw_os_error(28)))
-            } else {
-                Ok(())
-            }
-        })
+        let error = repack_cancelable(
+            &path,
+            &snapshot,
+            &PactMemoryOptions::default(),
+            None,
+            &mut |at| {
+                if at == stage {
+                    Err(crate::PactError::Io(std::io::Error::from_raw_os_error(28)))
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .expect_err("injected failure");
         assert_eq!(error.kind(), crate::PactErrorKind::Io, "{stage:?}");
         assert_eq!(
@@ -407,10 +418,11 @@ fn source_advancement_during_repack_discards_the_candidate() {
     let path = recorded_fixture(temp.path(), 5);
     let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
     let advance_path = path.clone();
-    let error = repack(
+    let error = repack_cancelable(
         &path,
         &snapshot,
         &PactMemoryOptions::default(),
+        None,
         &mut |stage| {
             if stage == RepackStage::CandidateComplete {
                 let mut tree = ContextTree::open_file(&advance_path, None).expect("open");
@@ -639,4 +651,199 @@ fn message_order_repair_reindexes_carried_keys_without_touching_canonical_record
         1 + ids_before.len() + 1,
         "system header, every recorded turn and the appended turn"
     );
+}
+
+#[test]
+fn cancelable_maintain_aborts_before_rename_and_preserves_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = recorded_fixture(temp.path(), 20);
+    let before = observe(&path, 20);
+    let bytes_before = std::fs::read(&path).expect("read");
+
+    // Pre-set cancel aborts during assessment.
+    let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
+    let preset = AtomicBool::new(true);
+    let err = super::assess_cancelable(
+        &snapshot,
+        &PactMemoryOptions::default(),
+        &MaintenancePolicy::default(),
+        Some(&preset),
+    )
+    .expect_err("preset cancel must abort assess");
+    assert_eq!(err.kind(), crate::PactErrorKind::Cancelled);
+    drop(snapshot);
+
+    // Flipping cancel at any pre-rename stage aborts cleanly, deletes .tmp, and keeps the writer
+    // usable without reopening.
+    let mut writer =
+        PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).expect("open writer");
+    writer.set_automatic_maintenance(false);
+    for stage in [
+        RepackStage::RecordsCopied,
+        RepackStage::CandidateComplete,
+        RepackStage::BeforeReplace,
+    ] {
+        let cancel = AtomicBool::new(false);
+        let err = writer
+            .maintain_cancelable_with_observer(&cancel, &mut |at| {
+                if at == stage {
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+            .expect_err("cancel before rename must abort");
+        assert_eq!(err.category(), "cancelled", "{stage:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            bytes_before,
+            "{stage:?}: source untouched"
+        );
+        let leftovers = std::fs::read_dir(temp.path())
+            .expect("dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".repack-"))
+            .count();
+        assert_eq!(leftovers, 0, "{stage:?}: no candidate left behind");
+    }
+
+    // Writer remains usable immediately after pre-rename cancellations.
+    writer
+        .append(PactAppendBatch {
+            source: "lens".to_string(),
+            batch_id: "after-cancel".to_string(),
+            expected: writer.version().clone(),
+            previous_checkpoint: Some("cp19".to_string()),
+            checkpoint: Some("cp20".to_string()),
+            messages: vec![PactAppendMessage {
+                row_id: "ac1".to_string(),
+                role: "user".to_string(),
+                parts: vec![part(
+                    json!({"componentType": "text_content", "content": "still writable"}),
+                )],
+                aux: PactAttrs::new(),
+            }],
+        })
+        .expect("append after cancel");
+    writer.close();
+    assert_eq!(observe(&path, 20).checkpoint.as_deref(), Some("cp20"));
+    assert_eq!(
+        observe(&path, 20).transactions.len(),
+        before.transactions.len() + 1
+    );
+}
+
+#[test]
+fn cancel_after_rename_completes_repin_and_keeps_writer_consistent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = recorded_fixture(temp.path(), 24);
+    let before = observe(&path, 24);
+    let bytes_before = std::fs::metadata(&path).expect("len").len();
+
+    let mut writer =
+        PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).expect("open writer");
+    writer.set_automatic_maintenance(false);
+    let cancel = AtomicBool::new(false);
+    let mut saw_replaced = false;
+    let report = writer
+        .maintain_cancelable_with_observer(&cancel, &mut |stage| {
+            if stage == RepackStage::Replaced {
+                saw_replaced = true;
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .expect("post-rename cancel must still complete repin");
+    assert!(saw_replaced);
+    assert!(report.repacked);
+    assert!(report.file_bytes_after < bytes_before, "{report:?}");
+
+    // Writer was repinned to the new inode and can immediately append.
+    writer
+        .append(PactAppendBatch {
+            source: "lens".to_string(),
+            batch_id: "after-repin".to_string(),
+            expected: writer.version().clone(),
+            previous_checkpoint: Some("cp23".to_string()),
+            checkpoint: Some("cp24".to_string()),
+            messages: vec![PactAppendMessage {
+                row_id: "rp1".to_string(),
+                role: "user".to_string(),
+                parts: vec![part(
+                    json!({"componentType": "text_content", "content": "post repin"}),
+                )],
+                aux: PactAttrs::new(),
+            }],
+        })
+        .expect("append after post-rename cancel");
+    writer.close();
+
+    let after = observe(&path, 24);
+    assert_eq!(after.transactions.len(), before.transactions.len() + 1);
+    assert_eq!(after.checkpoint.as_deref(), Some("cp24"));
+    crate::file_format::file_validate_json(&path).expect("validate");
+}
+
+#[test]
+fn cancel_first_entry_live_roots_and_finish_into_propagate_cancelled() {
+    use crate::pact_file::index::stage_rebuilt_index;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Cancellation before entry 1 in stage_rebuilt_index yields Cancelled (not empty index).
+    let cancel_first = AtomicBool::new(true);
+    let mut yielded = false;
+    let entries = std::iter::from_fn(|| {
+        if let Err(err) = super::check_cancel(Some(&cancel_first)) {
+            return Some(Err(err));
+        }
+        if yielded {
+            return None;
+        }
+        yielded = true;
+        Some(Ok((b"k".to_vec(), b"v".to_vec())))
+    });
+    let err = stage_rebuilt_index(entries, 64, 1, 1024 * 1024, 4096)
+        .err()
+        .expect("first-entry cancel must abort");
+    assert_eq!(err.kind(), crate::PactErrorKind::Cancelled);
+
+    // 2. Cancellation during live_roots_cancelable stops before scanning to EOF.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = recorded_fixture(temp.path(), 6);
+    let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).expect("snapshot");
+    let committed = usize::try_from(snapshot.committed_len()).expect("len");
+    let mapping = &snapshot.mapping()[..committed];
+    let cancel_roots = AtomicBool::new(false);
+    let mut iter = super::reachability::live_roots_cancelable(
+        mapping,
+        snapshot.index_root(),
+        Some(&cancel_roots),
+    );
+    assert!(iter.next().expect("current root").is_ok());
+    cancel_roots.store(true, Ordering::Release);
+    let root_err = iter
+        .next()
+        .expect("cancel error before EOF")
+        .expect_err("expected cancelled");
+    assert_eq!(root_err.kind(), crate::PactErrorKind::Cancelled);
+
+    // 3. Cancellation during staged.finish_into_cancelable / pack_reachable yields Cancelled.
+    let staged = stage_rebuilt_index(
+        (0..32_u32).map(|i| Ok((i.to_be_bytes().to_vec(), i.to_le_bytes().to_vec()))),
+        64,
+        1,
+        1024 * 1024,
+        4096,
+    )
+    .expect("stage rebuilt index");
+    let cancel_pack = AtomicBool::new(true);
+    let mut out = Vec::new();
+    let pack_err = staged
+        .finish_into_cancelable(&mut out, Some(&cancel_pack))
+        .expect_err("pack_reachable cancel must abort");
+    assert_eq!(pack_err.kind(), crate::PactErrorKind::Cancelled);
+    assert!(out.is_empty());
 }

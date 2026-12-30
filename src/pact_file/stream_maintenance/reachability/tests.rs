@@ -29,12 +29,13 @@ fn bounded_bitmap_uses_no_visited_scratch_for_native_fixture() {
     let roots = [snapshot.index_root(), snapshot.index_root()];
     let expected = oracle(&snapshot, &roots);
     let catalog = catalog(snapshot.mapping(), options.scratch_cache_bytes);
-    let report = count_reachable_pages(
+    let report = count_reachable_pages_cancelable(
         &snapshot,
         snapshot.mapping(),
         roots.into_iter().map(Ok),
         catalog,
         &options,
+        None,
     )
     .unwrap();
     assert_eq!(report.pages, expected);
@@ -111,12 +112,13 @@ fn run_encoded(
         io_chunk_bytes: 769,
         ..PactMemoryOptions::default()
     };
-    count_reachable_pages(
+    count_reachable_pages_cancelable(
         pages,
         &pages.0,
         roots.iter().copied().map(Ok),
         catalog(&pages.0, budget),
         &options,
+        None,
     )
 }
 
@@ -242,14 +244,16 @@ fn low_budget_and_bitmap_assessments_make_identical_maintenance_decisions() {
     let path = super::super::tests::recorded_fixture(temp.path(), 8);
     let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).unwrap();
     let policy = super::super::MaintenancePolicy::default();
-    let expected = super::super::assess(&snapshot, &PactMemoryOptions::default(), &policy).unwrap();
+    let expected =
+        super::super::assess_cancelable(&snapshot, &PactMemoryOptions::default(), &policy, None)
+            .unwrap();
     for budget in [0, 1, 64] {
         let options = PactMemoryOptions {
             scratch_cache_bytes: budget,
             ..PactMemoryOptions::default()
         };
         assert_eq!(
-            super::super::assess(&snapshot, &options, &policy).unwrap(),
+            super::super::assess_cancelable(&snapshot, &options, &policy, None).unwrap(),
             expected
         );
     }
@@ -319,7 +323,7 @@ fn baseline_roots_stream_with_current_root_and_share_one_visited_set() {
         &u64::MAX.to_le_bytes(),
     )
     .unwrap();
-    let roots = live_roots(&pages.0, address(2))
+    let roots = live_roots_cancelable(&pages.0, address(2), None)
         .collect::<PactResult<Vec<_>>>()
         .unwrap();
     assert_eq!(roots, [address(2), address(0), address(2), address(0)]);
@@ -328,12 +332,13 @@ fn baseline_roots_stream_with_current_root_and_share_one_visited_set() {
             scratch_cache_bytes: budget,
             ..PactMemoryOptions::default()
         };
-        let report = count_reachable_pages(
+        let report = count_reachable_pages_cancelable(
             &pages,
             &pages.0,
-            live_roots(&pages.0, address(2)),
+            live_roots_cancelable(&pages.0, address(2), None),
             catalog(&pages.0, budget),
             &options,
+            None,
         )
         .unwrap();
         assert_eq!(report.pages, 3);
@@ -374,10 +379,11 @@ fn native_record_checksum_corruption_is_not_an_admission_failure() {
             scratch_cache_bytes: budget,
             ..PactMemoryOptions::default()
         };
-        let error = super::super::assess(
+        let error = super::super::assess_cancelable(
             &snapshot,
             &options,
             &super::super::MaintenancePolicy::default(),
+            None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::PactErrorKind::CorruptFile);
@@ -393,7 +399,7 @@ fn fallback_large_frontier_and_unaligned_pages_roundtrip_and_cleanup() {
         io_chunk_bytes: 769,
         ..PactMemoryOptions::default()
     };
-    let mut state = DiskVisited::new(&pages.0, &options).unwrap();
+    let mut state = DiskVisited::new(&pages.0, &options, None).unwrap();
     let path = state.scratch.spool().path().unwrap().to_path_buf();
     for ordinal in 0..512 {
         assert!(state.enqueue(address(ordinal)).unwrap());
@@ -477,7 +483,7 @@ fn fallback_pending_write_and_read_errors_propagate() {
         scratch_cache_bytes: 0,
         ..PactMemoryOptions::default()
     };
-    let mut state = DiskVisited::new(&pages.0, &options).unwrap();
+    let mut state = DiskVisited::new(&pages.0, &options, None).unwrap();
     // Permit the real visited leaf write, then fail the following 16-byte pending node.
     inject_spool(&mut state, PAGE_BYTES, false);
     let before = state.scratch.scratch_bytes();
@@ -487,7 +493,7 @@ fn fallback_pending_write_and_read_errors_propagate() {
     assert_eq!(state.pending, 0);
     assert_eq!(state.top, None);
 
-    let mut state = DiskVisited::new(&pages.0, &options).unwrap();
+    let mut state = DiskVisited::new(&pages.0, &options, None).unwrap();
     state.enqueue(address(0)).unwrap();
     inject_spool(&mut state, 0, true);
     assert_eq!(state.pop().unwrap_err().kind(), crate::PactErrorKind::Io);
@@ -553,16 +559,17 @@ fn no_temporary_directory_child() {
     );
     let snapshot = Snapshot::open(&path, Arc::new(IoCounterSet::default())).unwrap();
     let options = PactMemoryOptions::default();
-    let roots = live_roots(snapshot.mapping(), snapshot.index_root())
+    let roots = live_roots_cancelable(snapshot.mapping(), snapshot.index_root(), None)
         .collect::<PactResult<Vec<_>>>()
         .unwrap();
     let expected = oracle(&snapshot, &roots);
-    let report = count_reachable_pages(
+    let report = count_reachable_pages_cancelable(
         &snapshot,
         snapshot.mapping(),
         roots.iter().copied().map(Ok),
         catalog(snapshot.mapping(), options.scratch_cache_bytes),
         &options,
+        None,
     )
     .unwrap();
     assert_eq!(report.pages, expected);
@@ -571,12 +578,13 @@ fn no_temporary_directory_child() {
         scratch_cache_bytes: 0,
         ..options
     };
-    let fallback = count_reachable_pages(
+    let fallback = count_reachable_pages_cancelable(
         &snapshot,
         snapshot.mapping(),
         roots.iter().copied().map(Ok),
         catalog(snapshot.mapping(), 0),
         &options,
+        None,
     );
     if std::env::var_os("PACT_BITMAP_TEST_TMP_WRITABLE").is_some() {
         let fallback = fallback.unwrap();

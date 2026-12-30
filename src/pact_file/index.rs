@@ -1549,14 +1549,23 @@ impl StagedAppendIndex<'_> {
     }
 
     pub(crate) fn finish_into(self, out: &mut dyn std::io::Write) -> PactResult<(u64, u64)> {
+        self.finish_into_cancelable(out, None)
+    }
+
+    pub(crate) fn finish_into_cancelable(
+        self,
+        out: &mut dyn std::io::Write,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> PactResult<(u64, u64)> {
         let mut counting = CountingWriter {
             inner: out,
             written: 0,
         };
-        let root = self.pages.finish_into(
+        let root = self.pages.finish_into_cancelable(
             self.root,
             super::codec::INDEX_BATCH_TARGET_PAGES,
             &mut counting,
+            cancel,
         )?;
         Ok((counting.written, root))
     }
@@ -3189,6 +3198,16 @@ impl<'a> StagedPages<'a> {
         max_pages: usize,
         out: &mut dyn std::io::Write,
     ) -> PactResult<u64> {
+        self.finish_into_cancelable(root, max_pages, out, None)
+    }
+
+    fn finish_into_cancelable(
+        self,
+        root: u64,
+        max_pages: usize,
+        out: &mut dyn std::io::Write,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> PactResult<u64> {
         if max_pages == 0 || max_pages > super::codec::MAX_INDEX_BATCH_PAGES {
             return Err(PactError::internal(
                 "Pact index batch page limit is out of range",
@@ -3204,7 +3223,8 @@ impl<'a> StagedPages<'a> {
             out,
             written: 0,
         };
-        let root = packer.pack_reachable(root)?;
+        let root = packer.pack_reachable(root, cancel)?;
+        super::stream_maintenance::check_cancel(cancel)?;
         packer.flush()?;
         if packer.written == 0 {
             return Err(PactError::invalid(
@@ -3227,9 +3247,14 @@ struct BatchPacker<'a> {
 }
 
 impl BatchPacker<'_> {
-    fn pack_reachable(&mut self, root: u64) -> PactResult<u64> {
+    fn pack_reachable(
+        &mut self,
+        root: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> PactResult<u64> {
         let mut stack = vec![(root, false)];
         while let Some((address, references_done)) = stack.pop() {
+            super::stream_maintenance::check_cancel(cancel)?;
             if self.relocated.contains_key(&address) {
                 continue;
             }

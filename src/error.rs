@@ -62,6 +62,9 @@ pub enum PactError {
 
     #[error(transparent)]
     View(#[from] ViewError),
+
+    #[error("{0}")]
+    Cancelled(String),
 }
 
 impl PactError {
@@ -113,6 +116,10 @@ impl PactError {
         Self::Unsupported(msg.into())
     }
 
+    pub fn cancelled(msg: impl Into<String>) -> Self {
+        Self::Cancelled(msg.into())
+    }
+
     pub fn kind(&self) -> PactErrorKind {
         match self {
             Self::Invalid(_) => PactErrorKind::Invalid,
@@ -128,6 +135,7 @@ impl PactError {
             Self::ParentMismatch(_) => PactErrorKind::ParentMismatch,
             Self::Unsupported(_) => PactErrorKind::Unsupported,
             Self::Io(_) => PactErrorKind::Io,
+            Self::Cancelled(_) => PactErrorKind::Cancelled,
 
             Self::Array(
                 PactArrayError::MissingDepth { .. }
@@ -163,6 +171,7 @@ pub enum PactErrorKind {
     ParentMismatch,
     Unsupported,
     Io,
+    Cancelled,
 }
 
 impl PactErrorKind {
@@ -182,6 +191,7 @@ impl PactErrorKind {
             Self::ParentMismatch => "parent_mismatch",
             Self::Unsupported => "unsupported",
             Self::Io => "io",
+            Self::Cancelled => "cancelled",
         }
     }
 }
