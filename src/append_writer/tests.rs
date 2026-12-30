@@ -178,6 +178,7 @@ fn c3_mixed_append_preserves_persisted_depth_mode_until_message_and_survives_reo
         .append_extensions(first.clone())
         .unwrap()
         .receipt()
+        .unwrap()
         .clone();
     assert!(
         !writer
@@ -195,6 +196,7 @@ fn c3_mixed_append_preserves_persisted_depth_mode_until_message_and_survives_reo
         .append_extensions(second.clone())
         .unwrap()
         .receipt()
+        .unwrap()
         .clone();
     assert!(
         writer
@@ -218,11 +220,11 @@ fn c3_mixed_append_preserves_persisted_depth_mode_until_message_and_survives_reo
     reopened.set_automatic_maintenance(false);
     assert_eq!(
         reopened.append_extensions(first).unwrap(),
-        PactAppendOutcome::AlreadyCommitted(committed)
+        PactAppendExtensionOutcome::AlreadyCommitted(committed)
     );
     assert_eq!(
         reopened.append_extensions(second).unwrap(),
-        PactAppendOutcome::AlreadyCommitted(second_receipt)
+        PactAppendExtensionOutcome::AlreadyCommitted(second_receipt)
     );
     assert_eq!(reopened.version(), &version);
     assert_eq!(reopened.checkpoint("lens").unwrap().as_deref(), Some("c1"));

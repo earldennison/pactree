@@ -20,17 +20,50 @@ pub struct PactAppendExtensionBatch {
     pub records: Vec<PactExtensionRecord>,
 }
 
-fn request_digest(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PactAppendExtensionOutcome {
+    Committed(PactAppendReceipt),
+    AlreadyCommitted(PactAppendReceipt),
+    /// Every record already exists in the file with matching canonical content
+    /// across one or more prior transactions. No revision was written, no batch
+    /// receipt was created for this `batch_id`, and the source checkpoint was
+    /// not advanced.
+    RecordsAlreadyPresent {
+        version: PactFileVersion,
+        row_ids: Vec<String>,
+    },
+}
+
+impl PactAppendExtensionOutcome {
+    pub fn receipt(&self) -> Option<&PactAppendReceipt> {
+        match self {
+            Self::Committed(receipt) | Self::AlreadyCommitted(receipt) => Some(receipt),
+            Self::RecordsAlreadyPresent { .. } => None,
+        }
+    }
+}
+
+fn request_digest_with_options(
     identity: &str,
     branch: &str,
     batch: &PactAppendExtensionBatch,
+    include_created_at: bool,
 ) -> PactResult<[u8; 32]> {
+    let mut records = serde_json::to_value(&batch.records)
+        .map_err(|error| PactError::codec(format!("encode extension records: {error}")))?;
+    if !include_created_at && let Some(items) = records.as_array_mut() {
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("created_at_ns");
+            }
+        }
+    }
     let mut value = json!({
         "schema": PACT_APPEND_EXTENSIONS_REQUEST_SCHEMA,
         "file_identity": identity, "branch_id": branch,
         "source": batch.source, "batch_id": batch.batch_id,
         "previous_checkpoint": batch.previous_checkpoint, "checkpoint": batch.checkpoint,
-        "records": batch.records,
+        "records": records,
     });
     // Map order is not semantic; array order, JSON types and every record field are.
     value.sort_all_objects();
@@ -38,6 +71,22 @@ fn request_digest(
     serde_json::to_writer(&mut writer, &value)
         .map_err(|error| PactError::codec(format!("encode extension append request: {error}")))?;
     Ok(*writer.0.finalize().as_bytes())
+}
+
+fn request_digest(
+    identity: &str,
+    branch: &str,
+    batch: &PactAppendExtensionBatch,
+) -> PactResult<[u8; 32]> {
+    request_digest_with_options(identity, branch, batch, true)
+}
+
+fn request_content_digest(
+    identity: &str,
+    branch: &str,
+    batch: &PactAppendExtensionBatch,
+) -> PactResult<[u8; 32]> {
+    request_digest_with_options(identity, branch, batch, false)
 }
 
 fn record_content_digest(record: &PactExtensionRecord) -> PactResult<[u8; 32]> {
@@ -84,12 +133,13 @@ impl PactAppendWriter {
     /// Per-record idempotency uses the primary record index: records already present
     /// with identical canonical content (excluding `created_at_ns`) are skipped; any
     /// record whose existing content differs rejects the whole batch with
-    /// `IdempotencyConflict`. When every record is already present, no new revision
-    /// is written and `AlreadyCommitted` is returned.
+    /// `IdempotencyConflict`. When every record is already present across prior
+    /// transactions, no revision is written, no receipt is created for `batch_id`,
+    /// the source checkpoint is not advanced, and `RecordsAlreadyPresent` is returned.
     pub fn append_extensions(
         &mut self,
         batch: PactAppendExtensionBatch,
-    ) -> Result<PactAppendOutcome, PactAppendFailure> {
+    ) -> Result<PactAppendExtensionOutcome, PactAppendFailure> {
         if self.reconciliation_required {
             return Err(PactAppendFailure::ResourceUnavailable(
                 "the writer must be reopened after an unknown publication outcome".to_string(),
@@ -125,9 +175,15 @@ impl PactAppendWriter {
         }
         let identity = hex(&self.version.file_identity);
         let digest = request_digest(&identity, &self.branch_id, &batch).map_err(map_precommit)?;
+        let content_digest =
+            request_content_digest(&identity, &self.branch_id, &batch).map_err(map_precommit)?;
+        let content_digest_hex = hex(&content_digest);
         if let Some(receipt) = self.lookup(&batch.source, &batch.batch_id)? {
             if receipt.request_digest == digest {
-                return Ok(PactAppendOutcome::AlreadyCommitted(receipt));
+                return Ok(PactAppendExtensionOutcome::AlreadyCommitted(receipt));
+            }
+            if self.same_batch_matches_ignoring_created_at(&receipt, &batch, &content_digest_hex)? {
+                return Ok(PactAppendExtensionOutcome::AlreadyCommitted(receipt));
             }
             return Err(PactAppendFailure::IdempotencyConflict);
         }
@@ -139,9 +195,10 @@ impl PactAppendWriter {
             });
         }
         let mut cache = crate::pact_file::extension::ExtensionTxCache::default();
+        let mut requested_ids = Vec::with_capacity(batch.records.len());
         let mut new_records = Vec::with_capacity(batch.records.len());
-        let mut first_existing_tx: Option<String> = None;
         for record in batch.records {
+            requested_ids.push(record.record_id.clone());
             match crate::pact_file::extension::record_at_with_cache(
                 &self.pinned.snapshot,
                 &self.branch_id,
@@ -155,9 +212,6 @@ impl PactAppendWriter {
                     let incoming_digest = record_content_digest(&record).map_err(map_precommit)?;
                     if existing_digest != incoming_digest {
                         return Err(PactAppendFailure::IdempotencyConflict);
-                    }
-                    if first_existing_tx.is_none() {
-                        first_existing_tx = Some(existing.transaction_id);
                     }
                 }
                 Err(PactError::NotFound(_)) => {
@@ -173,16 +227,10 @@ impl PactAppendWriter {
             }
         }
         if new_records.is_empty() {
-            let receipt = PactAppendReceipt {
+            return Ok(PactAppendExtensionOutcome::RecordsAlreadyPresent {
                 version: self.version.clone(),
-                transaction_id: first_existing_tx.unwrap_or_default(),
-                source: batch.source,
-                batch_id: batch.batch_id,
-                request_digest: digest,
-                checkpoint: batch.previous_checkpoint,
-                row_ids: Vec::new(),
-            };
-            return Ok(PactAppendOutcome::AlreadyCommitted(receipt));
+                row_ids: requested_ids,
+            });
         }
         let revision = self.version.revision.checked_add(1).ok_or_else(|| {
             PactAppendFailure::FormatLimit("branch revision overflow".to_string())
@@ -200,7 +248,9 @@ impl PactAppendWriter {
             PACT_APPEND_RECEIPT_KIND,
             record_id(&batch.source, &batch.batch_id),
             json!({
-                "schema": PACT_APPEND_RECEIPT_KIND, "request_digest": hex(&digest),
+                "schema": PACT_APPEND_RECEIPT_KIND,
+                "request_digest": hex(&digest),
+                "request_content_digest": content_digest_hex,
                 "file_identity": identity, "branch_id": self.branch_id,
                 "generation": generation, "revision": revision, "transaction_id": transaction_id,
                 "source": batch.source, "batch_id": batch.batch_id,
@@ -307,7 +357,7 @@ impl PactAppendWriter {
                         }
                     })?;
                 self.maintain_after_commit();
-                Ok(PactAppendOutcome::Committed(receipt))
+                Ok(PactAppendExtensionOutcome::Committed(receipt))
             }
             Err(PublishError::Rejected(error)) => Err(self.map_rejected(error)),
             Err(PublishError::Unknown(cause)) => {
@@ -319,6 +369,61 @@ impl PactAppendWriter {
                 })
             }
         }
+    }
+
+    fn same_batch_matches_ignoring_created_at(
+        &self,
+        receipt: &PactAppendReceipt,
+        batch: &PactAppendExtensionBatch,
+        content_digest_hex: &str,
+    ) -> Result<bool, PactAppendFailure> {
+        let Some(stored_record) = self
+            .latest_record_for_key(&batch_key(&batch.source, &batch.batch_id))
+            .map_err(map_precommit)?
+        else {
+            return Ok(false);
+        };
+        if let Some(stored_content_digest) = stored_record
+            .payload
+            .get("request_content_digest")
+            .and_then(Value::as_str)
+        {
+            return Ok(stored_content_digest == content_digest_hex);
+        }
+        // Fallback for receipts written before `request_content_digest` existed:
+        // require identical checkpoint pair, identical ordered row_ids, and
+        // matching canonical content (ignoring write-time `created_at_ns`).
+        let expected_prev = serde_json::to_value(&batch.previous_checkpoint)
+            .map_err(|error| map_precommit(PactError::codec(error.to_string())))?;
+        if stored_record.payload.get("previous_checkpoint") != Some(&expected_prev)
+            || receipt.checkpoint != batch.checkpoint
+            || receipt.row_ids.len() != batch.records.len()
+            || !receipt
+                .row_ids
+                .iter()
+                .zip(batch.records.iter())
+                .all(|(id, record)| id == &record.record_id)
+        {
+            return Ok(false);
+        }
+        let mut cache = crate::pact_file::extension::ExtensionTxCache::default();
+        for record in &batch.records {
+            let Ok(existing) = crate::pact_file::extension::record_at_with_cache(
+                &self.pinned.snapshot,
+                &self.branch_id,
+                &record.record_id,
+                None,
+                &mut cache,
+            ) else {
+                return Ok(false);
+            };
+            let existing_digest = record_content_digest(&existing.record).map_err(map_precommit)?;
+            let incoming_digest = record_content_digest(record).map_err(map_precommit)?;
+            if existing_digest != incoming_digest {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn read_published_neutral_receipt(

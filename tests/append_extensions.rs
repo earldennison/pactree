@@ -1,7 +1,7 @@
 use pactree::{
-    ContextTree, PACT_APPEND_EXTENSIONS_CAPABILITY, PactAppendExtensionBatch, PactAppendFailure,
-    PactAppendOutcome, PactAppendWriter, PactExtensionRecord, PactFileReadHandle,
-    PactMemoryOptions,
+    ContextTree, PACT_APPEND_EXTENSIONS_CAPABILITY, PactAppendExtensionBatch,
+    PactAppendExtensionOutcome, PactAppendFailure, PactAppendWriter, PactExtensionRecord,
+    PactFileReadHandle, PactMemoryOptions,
 };
 use serde_json::json;
 
@@ -50,6 +50,7 @@ fn neutral_batches_preserve_context_and_retry_after_reopen() {
         .append_extensions(first.clone())
         .unwrap()
         .receipt()
+        .unwrap()
         .clone();
     assert_eq!(receipt.row_ids, ["z", "a"]);
     assert_eq!(
@@ -68,7 +69,7 @@ fn neutral_batches_preserve_context_and_retry_after_reopen() {
     let mut writer = PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).unwrap();
     assert_eq!(
         writer.append_extensions(first).unwrap(),
-        PactAppendOutcome::AlreadyCommitted(receipt)
+        PactAppendExtensionOutcome::AlreadyCommitted(receipt)
     );
     assert_eq!(writer.checkpoint("gateway").unwrap(), Some(String::new()));
     assert_eq!(writer.version().revision, 2);
@@ -141,10 +142,15 @@ fn neutral_conflicts_are_atomic_and_digest_covers_order_and_payload() {
         Err(PactAppendFailure::Conflict { .. })
     ));
     let duplicate = batch(&writer, "b3", vec![record("z", json!(null))]);
-    assert!(matches!(
-        writer.append_extensions(duplicate),
-        Ok(PactAppendOutcome::AlreadyCommitted(_))
-    ));
+    let expected_version = writer.version().clone();
+    assert_eq!(
+        writer.append_extensions(duplicate).unwrap(),
+        PactAppendExtensionOutcome::RecordsAlreadyPresent {
+            version: expected_version,
+            row_ids: vec!["z".to_string()],
+        }
+    );
+    assert_eq!(writer.lookup("gateway", "b3").unwrap(), None);
     let conflicting = batch(&writer, "b4", vec![record("z", json!(true))]);
     assert!(matches!(
         writer.append_extensions(conflicting),
@@ -175,7 +181,8 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
 
     let bytes_after_b1 = std::fs::read(&path).unwrap();
 
-    // Same records in a different batch id and different order: no new revision, identical bytes.
+    // Same records in a different batch id and different order: no new revision,
+    // identical bytes, no fabricated receipt, and lookup stays None.
     let mut rebatched = batch(
         &writer,
         "b2",
@@ -186,11 +193,17 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     );
     // Different write-time created_at_ns should not trigger a conflict.
     rebatched.records[0].created_at_ns = Some(999_999_999);
-    assert!(matches!(
-        writer.append_extensions(rebatched),
-        Ok(PactAppendOutcome::AlreadyCommitted(_))
-    ));
+    rebatched.checkpoint = Some("cp-should-not-advance".to_string());
+    assert_eq!(
+        writer.append_extensions(rebatched).unwrap(),
+        PactAppendExtensionOutcome::RecordsAlreadyPresent {
+            version: writer.version().clone(),
+            row_ids: vec!["r2".to_string(), "r1".to_string()],
+        }
+    );
     assert_eq!(writer.version().revision, 1);
+    assert_eq!(writer.lookup("gateway", "b2").unwrap(), None);
+    assert_eq!(writer.checkpoint("gateway").unwrap(), None);
     assert_eq!(std::fs::read(&path).unwrap(), bytes_after_b1);
 
     // Mixed batch: r2 already exists identically, r3 is new -> writes only r3 in one revision.
@@ -204,7 +217,7 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     );
     let mixed_outcome = writer.append_extensions(mixed.clone()).unwrap();
     let mixed_receipt = match mixed_outcome {
-        PactAppendOutcome::Committed(r) => r,
+        PactAppendExtensionOutcome::Committed(r) => r,
         other => panic!("expected Committed, got {other:?}"),
     };
     assert_eq!(mixed_receipt.row_ids, vec!["r3".to_string()]);
@@ -213,8 +226,18 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
 
     // Exact retry of mixed batch hits receipt directly.
     assert_eq!(
-        writer.append_extensions(mixed).unwrap(),
-        PactAppendOutcome::AlreadyCommitted(mixed_receipt)
+        writer.append_extensions(mixed.clone()).unwrap(),
+        PactAppendExtensionOutcome::AlreadyCommitted(mixed_receipt.clone())
+    );
+    assert_eq!(writer.version().revision, 2);
+
+    // Same batch_id retry with ONLY created_at_ns changed also returns AlreadyCommitted.
+    let mut mixed_restamped = mixed;
+    mixed_restamped.records[0].created_at_ns = Some(111_222_333);
+    mixed_restamped.records[1].created_at_ns = Some(444_555_666);
+    assert_eq!(
+        writer.append_extensions(mixed_restamped).unwrap(),
+        PactAppendExtensionOutcome::AlreadyCommitted(mixed_receipt)
     );
     assert_eq!(writer.version().revision, 2);
 
@@ -236,6 +259,51 @@ fn per_record_idempotency_skips_matching_writes_mixed_and_rejects_conflicts() {
     assert_eq!(
         writer.lookup_extension("r2").unwrap().unwrap().payload,
         json!({"text": "b"})
+    );
+
+    // Multi-transaction known set (r1 from rev 1 + r3 from rev 2) under unused batch id:
+    // no revision, no receipt, checkpoint untouched across reopen, and batch id remains usable.
+    let cross_tx = PactAppendExtensionBatch {
+        source: "gateway".to_string(),
+        batch_id: "b_cross".to_string(),
+        expected: writer.version().clone(),
+        previous_checkpoint: writer.checkpoint("gateway").unwrap(),
+        checkpoint: Some("cp-not-saved".to_string()),
+        records: vec![
+            record("r1", json!({"text": "a"})),
+            record("r3", json!({"text": "c"})),
+        ],
+    };
+    let bytes_before_cross = std::fs::read(&path).unwrap();
+    assert_eq!(
+        writer.append_extensions(cross_tx).unwrap(),
+        PactAppendExtensionOutcome::RecordsAlreadyPresent {
+            version: writer.version().clone(),
+            row_ids: vec!["r1".to_string(), "r3".to_string()],
+        }
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_before_cross);
+    writer.close();
+
+    let mut reopened = PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).unwrap();
+    reopened.set_automatic_maintenance(false);
+    assert_eq!(reopened.lookup("gateway", "b_cross").unwrap(), None);
+    assert_eq!(reopened.checkpoint("gateway").unwrap(), None);
+    let reuse_batch = PactAppendExtensionBatch {
+        source: "gateway".to_string(),
+        batch_id: "b_cross".to_string(),
+        expected: reopened.version().clone(),
+        previous_checkpoint: None,
+        checkpoint: Some("cp-final".to_string()),
+        records: vec![record("r_after_cross", json!({"text": "fresh"}))],
+    };
+    assert!(matches!(
+        reopened.append_extensions(reuse_batch).unwrap(),
+        PactAppendExtensionOutcome::Committed(_)
+    ));
+    assert_eq!(
+        reopened.checkpoint("gateway").unwrap().as_deref(),
+        Some("cp-final")
     );
 }
 
@@ -266,10 +334,18 @@ fn per_record_idempotency_stays_index_backed_at_10k_records() {
     ];
     let start = std::time::Instant::now();
     let replay = batch(&writer, "replay_diff_batch", sample_existing);
-    assert!(matches!(
-        writer.append_extensions(replay),
-        Ok(PactAppendOutcome::AlreadyCommitted(_))
-    ));
+    let expected_version = writer.version().clone();
+    assert_eq!(
+        writer.append_extensions(replay).unwrap(),
+        PactAppendExtensionOutcome::RecordsAlreadyPresent {
+            version: expected_version,
+            row_ids: vec![
+                "rec_00_000".to_string(),
+                "rec_09_250".to_string(),
+                "rec_19_499".to_string(),
+            ],
+        }
+    );
     let elapsed = start.elapsed();
     eprintln!("10k-record per-record replay lookup took {elapsed:?}");
     assert_eq!(writer.version().revision, total_batches as u64);

@@ -20,7 +20,7 @@ fn receipt_read_failure_after_neutral_publication_requires_reconciliation() {
     let mut reopened = PactAppendWriter::open(&path, "main", PactMemoryOptions::default()).unwrap();
     assert!(matches!(
         reopened.append_extensions(batch),
-        Ok(PactAppendOutcome::AlreadyCommitted(_))
+        Ok(PactAppendExtensionOutcome::AlreadyCommitted(_))
     ));
     assert_eq!(reopened.version().revision, 1);
 }
@@ -41,7 +41,7 @@ fn neutral_append_walks_history_once_per_open_not_per_commit() {
             let out = writer.append_extensions(batch.clone()).unwrap();
             assert_eq!(
                 writer.append_extensions(batch).unwrap(),
-                PactAppendOutcome::AlreadyCommitted(out.receipt().clone())
+                PactAppendExtensionOutcome::AlreadyCommitted(out.receipt().unwrap().clone())
             );
         }
         assert_eq!(scans.get(), 1, "neutral publication replayed the branch");
@@ -97,7 +97,7 @@ fn extension_publication_faults_keep_evidence_receipt_and_checkpoint_atomic() {
             let receipt = writer.lookup("gateway", "b1").unwrap().unwrap();
             assert_eq!(
                 writer.append_extensions(batch).unwrap(),
-                PactAppendOutcome::AlreadyCommitted(receipt)
+                PactAppendExtensionOutcome::AlreadyCommitted(receipt)
             );
             assert_eq!(writer.version().revision, 1);
         } else {
@@ -116,7 +116,7 @@ fn extension_publication_faults_keep_evidence_receipt_and_checkpoint_atomic() {
             writer.set_fault_point(None);
             assert!(matches!(
                 writer.append_extensions(batch).unwrap(),
-                PactAppendOutcome::Committed(_)
+                PactAppendExtensionOutcome::Committed(_)
             ));
         }
         let reader = crate::PactFileReadHandle::open(&path, None).unwrap();
@@ -143,6 +143,7 @@ fn extension_only_publication_has_no_context_ops_and_retries_across_repack() {
         .append_extensions(first.clone())
         .unwrap()
         .receipt()
+        .unwrap()
         .clone();
     for id in ["a", "m", "b"] {
         let request = request(&writer, id);
@@ -159,7 +160,7 @@ fn extension_only_publication_has_no_context_ops_and_retries_across_repack() {
     assert!(writer.maintain().unwrap().repacked);
     assert_eq!(
         writer.append_extensions(first).unwrap(),
-        PactAppendOutcome::AlreadyCommitted(receipt)
+        PactAppendExtensionOutcome::AlreadyCommitted(receipt)
     );
     assert_eq!(crate::tests::instrumentation::ledger_hydration_count(), 0);
     assert_eq!(writer.version().revision, 4);
